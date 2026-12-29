@@ -173,22 +173,7 @@ impl AppState {
             server_text: &server_texts[&entry.server],
         }));
 
-        // 3. Report, per server, the tools whose declaration is incomplete.
-        for q in catalog_quality(tools.values()) {
-            tracing::info!(
-                server = %q.server,
-                tools = q.tools,
-                without_output_schema = q.without_output_schema.len(),
-                invalid_output_schema = q.invalid_output_schema.len(),
-                without_annotations = q.without_annotations.len(),
-                without_output_schema_names = %sample_names(&q.without_output_schema),
-                invalid_output_schema_names = %sample_names(&q.invalid_output_schema),
-                without_annotations_names = %sample_names(&q.without_annotations),
-                "catalog quality"
-            );
-        }
-
-        // 4. Publish atomically.
+        // 3. Publish atomically.
         tracing::info!(tools = tools.len(), "tool catalog rebuilt");
         metrics::gauge!(metric::CATALOG_TOOLS).set(tools.len() as f64);
         self.catalog.store(Arc::new(ToolCatalog {
@@ -277,11 +262,11 @@ fn tool_entry(server: &str, tool: &Tool) -> ToolEntry {
     ToolEntry {
         server: server.to_owned(),
         upstream_name: tool.name.to_string(),
-        validator: compile_schema(&tool.name, SchemaKind::Input, &tool.input_schema),
+        validator: compile_schema(server, &tool.name, SchemaKind::Input, &tool.input_schema),
         output_validator: tool
             .output_schema
             .as_deref()
-            .and_then(|schema| compile_schema(&tool.name, SchemaKind::Output, schema)),
+            .and_then(|schema| compile_schema(server, &tool.name, SchemaKind::Output, schema)),
         tool: exposed,
     }
 }
@@ -300,6 +285,7 @@ enum SchemaKind {
 /// No external `$ref` is fetched: `jsonschema` is built without `resolve-http` and
 /// `resolve-file`, so such a reference makes the compilation fail instead.
 fn compile_schema(
+    server: &str,
     tool: &str,
     kind: SchemaKind,
     schema: &JsonObject,
@@ -310,68 +296,17 @@ fn compile_schema(
         Err(e) => {
             match kind {
                 SchemaKind::Input => tracing::warn!(
+                    server,
                     tool,
                     error = %e,
                     "inputSchema cannot be compiled, validation delegated to the upstream"
                 ),
                 SchemaKind::Output => {
-                    tracing::warn!(tool, error = %e, "outputSchema cannot be compiled")
+                    tracing::warn!(server, tool, error = %e, "outputSchema cannot be compiled")
                 }
             }
             None
         }
-    }
-}
-
-/// Quality of a server's tool declarations, logged at each catalog rebuild ("catalog
-/// quality"). Names are upstream tool names.
-#[derive(Debug, Default, PartialEq, Eq)]
-struct ServerQuality {
-    server: String,
-    /// Number of tools of the server in the catalog.
-    tools: usize,
-    /// Tools that declare no `outputSchema`.
-    without_output_schema: Vec<String>,
-    /// Tools whose `outputSchema` is declared but cannot be compiled.
-    invalid_output_schema: Vec<String>,
-    /// Tools that declare no `annotations`.
-    without_annotations: Vec<String>,
-}
-
-/// Groups the catalog entries by server and lists, for each one, the tools whose
-/// declaration is incomplete. Servers come out sorted by name.
-fn catalog_quality<'a>(entries: impl IntoIterator<Item = &'a ToolEntry>) -> Vec<ServerQuality> {
-    let mut by_server: BTreeMap<&str, ServerQuality> = BTreeMap::new();
-    for entry in entries {
-        let q = by_server
-            .entry(&entry.server)
-            .or_insert_with(|| ServerQuality {
-                server: entry.server.clone(),
-                ..ServerQuality::default()
-            });
-        q.tools += 1;
-        let name = || entry.upstream_name.clone();
-        match (&entry.tool.output_schema, &entry.output_validator) {
-            (None, _) => q.without_output_schema.push(name()),
-            (Some(_), None) => q.invalid_output_schema.push(name()),
-            (Some(_), Some(_)) => {}
-        }
-        if entry.tool.annotations.is_none() {
-            q.without_annotations.push(name());
-        }
-    }
-    by_server.into_values().collect()
-}
-
-/// At most this many names per category in the "catalog quality" log line.
-const MAX_LOGGED_NAMES: usize = 20;
-
-/// Joins at most [`MAX_LOGGED_NAMES`] names, and says how many were left out.
-fn sample_names(names: &[String]) -> String {
-    let shown = names[..names.len().min(MAX_LOGGED_NAMES)].join(", ");
-    match names.len().saturating_sub(MAX_LOGGED_NAMES) {
-        0 => shown,
-        more => format!("{shown}, … (+{more})"),
     }
 }
 
@@ -381,8 +316,8 @@ mod tests {
 
     use super::*;
 
-    /// An upstream tool with this input schema, optional output schema and annotations.
-    fn tool(name: &str, output_schema: Option<Value>, annotated: bool) -> Tool {
+    /// An upstream tool with a fixed input schema and an optional output schema.
+    fn tool(name: &str, output_schema: Option<Value>) -> Tool {
         let mut value = json!({
             "name": name,
             "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
@@ -390,20 +325,17 @@ mod tests {
         if let Some(schema) = output_schema {
             value["outputSchema"] = schema;
         }
-        if annotated {
-            value["annotations"] = json!({"readOnlyHint": true});
-        }
         serde_json::from_value(value).unwrap()
     }
 
-    fn entry(server: &str, name: &str, output_schema: Option<Value>, annotated: bool) -> ToolEntry {
-        tool_entry(server, &tool(name, output_schema, annotated))
+    fn entry(server: &str, name: &str, output_schema: Option<Value>) -> ToolEntry {
+        tool_entry(server, &tool(name, output_schema))
     }
 
     #[test]
     fn valid_output_schema_is_compiled() {
         let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
-        let e = entry("srv", "t", Some(schema), false);
+        let e = entry("srv", "t", Some(schema));
         let validator = e.output_validator.expect("compiled");
         assert!(validator.is_valid(&json!({"n": 1})));
         assert!(!validator.is_valid(&json!({"n": "one"})));
@@ -413,14 +345,14 @@ mod tests {
 
     #[test]
     fn missing_output_schema_gives_no_validator() {
-        let e = entry("srv", "t", None, false);
+        let e = entry("srv", "t", None);
         assert!(e.output_validator.is_none());
         assert!(e.tool.output_schema.is_none());
     }
 
     #[test]
     fn invalid_output_schema_keeps_the_tool_and_its_declaration() {
-        let e = entry("srv", "t", Some(json!({"type": 12})), false);
+        let e = entry("srv", "t", Some(json!({"type": 12})));
         assert!(e.output_validator.is_none());
         // The declaration is kept as is (it is still returned by search_tools).
         assert_eq!(e.tool.output_schema.as_deref().unwrap()["type"], 12);
@@ -441,7 +373,7 @@ mod tests {
             "properties": {"results": {"type": "array", "items": {"$ref": "#/$defs/Item"}}},
             "required": ["results"],
         });
-        let validator = entry("srv", "t", Some(schema), false)
+        let validator = entry("srv", "t", Some(schema))
             .output_validator
             .expect("compiled");
         assert!(validator.is_valid(&json!({"results": [{"id": "a"}]})));
@@ -452,14 +384,14 @@ mod tests {
     fn non_object_root_output_schemas_are_compiled() {
         // SEP-2106: the root of an outputSchema can be an array, a primitive…
         let array = json!({"type": "array", "items": {"type": "string"}});
-        let validator = entry("srv", "t", Some(array), false)
+        let validator = entry("srv", "t", Some(array))
             .output_validator
             .expect("array root");
         assert!(validator.is_valid(&json!(["a", "b"])));
         assert!(!validator.is_valid(&json!({"a": 1})));
 
         let integer = json!({"type": "integer"});
-        let validator = entry("srv", "t", Some(integer), false)
+        let validator = entry("srv", "t", Some(integer))
             .output_validator
             .expect("integer root");
         assert!(validator.is_valid(&json!(3)));
@@ -475,54 +407,11 @@ mod tests {
             ("file:///etc/passwd", "resolve-file"),
         ] {
             let schema = json!({"$ref": uri});
-            let e = entry("srv", "t", Some(schema.clone()), false);
+            let e = entry("srv", "t", Some(schema.clone()));
             assert!(e.output_validator.is_none(), "{uri}");
             // The failure comes from the disabled feature, not from a network/file error.
             let error = jsonschema::validator_for(&schema).unwrap_err().to_string();
             assert!(error.contains(feature), "{uri}: {error}");
         }
-    }
-
-    #[test]
-    fn catalog_quality_counts_incomplete_declarations_per_server() {
-        let ok = json!({"type": "object"});
-        let entries = [
-            entry("b", "full", Some(ok.clone()), true),
-            entry("b", "bare", None, false),
-            entry("a", "broken", Some(json!({"type": 12})), true),
-            entry("a", "plain", Some(ok), false),
-            entry("a", "none", None, true),
-        ];
-        let quality = catalog_quality(&entries);
-        assert_eq!(
-            quality,
-            vec![
-                ServerQuality {
-                    server: "a".into(),
-                    tools: 3,
-                    without_output_schema: vec!["none".into()],
-                    invalid_output_schema: vec!["broken".into()],
-                    without_annotations: vec!["plain".into()],
-                },
-                ServerQuality {
-                    server: "b".into(),
-                    tools: 2,
-                    without_output_schema: vec!["bare".into()],
-                    invalid_output_schema: vec![],
-                    without_annotations: vec!["bare".into()],
-                },
-            ]
-        );
-    }
-
-    #[test]
-    fn logged_names_are_truncated() {
-        let names: Vec<String> = (0..23).map(|i| format!("t{i}")).collect();
-        assert_eq!(sample_names(&names[..2]), "t0, t1");
-        assert_eq!(sample_names(&[]), "");
-        let sample = sample_names(&names);
-        assert!(sample.starts_with("t0, t1,"), "{sample}");
-        assert!(sample.contains("t19, … (+3)"), "{sample}");
-        assert!(!sample.contains("t20"), "{sample}");
     }
 }
