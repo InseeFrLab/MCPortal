@@ -7,13 +7,14 @@
 mod common;
 
 use std::{
-    fs,
     net::SocketAddr,
     path::PathBuf,
     time::{Duration, Instant},
 };
 
-use common::{Runner, RunnerProcess, config, eventually, within};
+#[cfg(target_os = "linux")]
+use common::RunnerProcess;
+use common::{Runner, config, eventually};
 use monty_pool::{
     Checkout, Pool, PoolConfig, PoolError, RemoteCause, ReplConfig, ResumeValue, TurnEvent,
     on_print_sync,
@@ -177,6 +178,7 @@ async fn oversize_message_is_named() {
     }
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires MONTY_BIN"]
 async fn no_process_left() {
@@ -205,12 +207,13 @@ async fn no_process_left() {
     assert_eq!(outcomes, ["closed", "closed", "closed", "session_timeout"]);
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires MONTY_BIN"]
 async fn environment_of_the_runner_is_invisible() {
     let runner = RunnerProcess::start(&monty_bin(), &[]).await;
     // Otherwise the check below would prove nothing.
-    let environment = |pid: u32| fs::read_to_string(format!("/proc/{pid}/environ")).unwrap();
+    let environment = |pid: u32| std::fs::read_to_string(format!("/proc/{pid}/environ")).unwrap();
     assert!(environment(runner.pid).contains("RUNNER_TEST_SECRET"));
 
     let suspended = Suspended::start(runner.addr).await;
@@ -220,6 +223,7 @@ async fn environment_of_the_runner_is_invisible() {
     assert_eq!(suspended.resume(1).await, MontyObject::int(2));
 }
 
+#[cfg(target_os = "linux")]
 #[tokio::test]
 #[ignore = "requires MONTY_BIN"]
 async fn sigterm_lets_the_script_finish() {
@@ -232,7 +236,7 @@ async fn sigterm_lets_the_script_finish() {
     assert_eq!(runner.children().len(), 1, "the script is still there");
     assert_eq!(suspended.resume(41).await, MontyObject::int(42));
 
-    assert!(within("exit", runner.exited()).await.success());
+    assert!(runner.exited().await.success());
     let sessions = runner.logs("session");
     assert!(sessions.iter().any(|log| log["outcome"] == "closed"));
     assert_eq!(runner.logs("code runner stopped").len(), 1);

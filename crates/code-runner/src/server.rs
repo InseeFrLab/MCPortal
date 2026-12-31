@@ -39,8 +39,9 @@ use crate::{
 const FLUSH_GRACE: Duration = Duration::from_secs(5);
 
 /// Relays sessions until `shutdown` completes, then refuses new ones and lets those in progress
-/// finish (within the session timeout). On return after a shutdown, every worker is dead and
-/// reaped. What a worker started is too if [`Config::sweep`] is on, as far as [`crate::sweep`] can.
+/// finish. It returns at most a session timeout, an end of session (7.5 s) and [`FLUSH_GRACE`]
+/// after `shutdown`. Every worker is then dead, and what it started too if [`Config::sweep`] is on,
+/// within the limits described in [`crate::session`] and [`crate::sweep`].
 pub async fn serve(
     listener: TcpListener,
     config: Config,
@@ -93,7 +94,7 @@ pub async fn serve(
         );
     tokio::pin!(server);
 
-    // Every permit is back once every worker is dead and the last sweep is over.
+    // Every permit is back once every session has ended, its sweep included.
     let sessions_over = async {
         let _ = draining.await;
         let _ = relay.permits.acquire_many(max_sessions).await;
@@ -163,6 +164,9 @@ impl Relay {
         let session =
             Session::launch(&self.config.monty_bin, workers, permit).map_err(|error| {
                 tracing::error!(%error, "cannot launch the worker");
+                // Leftover processes may have used up the pids, and no session may be there to
+                // sweep them when it ends.
+                self.workers.sweep_in_background();
                 refuse(Cause::WorkerUnavailable, "worker unavailable")
             })?;
         let limit = Duration::from_secs(self.config.session_timeout_seconds);

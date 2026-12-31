@@ -25,6 +25,12 @@ timeouts of `call_tool` (ADR-0004).
 - Gateway and runner speak Monty's own public gRPC protocol. The runner is a relay to
   `monty subprocess` that does not decode messages. The gateway opens one connection per execution,
   so that the Kubernetes Service spreads scripts across runner pods.
+- The runner bounds each message (`--max-message-mb`, 16 by default) well below the 256 MiB of the
+  protocol: it holds several copies of a message per session, so its memory depends on this limit.
+- The runner is a child subreaper and, at the end of each session, kills the processes that a worker
+  left behind. This is defence in depth, on Linux only: an escaped process has the uid of the runner
+  and can attack it, so the container remains the boundary. The system calls come from `rustix`,
+  which avoids `unsafe` code.
 - Callable tools: `inputSchema` and `outputSchema` must both compile (not configurable), and the tool
   must be read-only by default (`tool_policy`, overridable per server). Responses are validated
   against the `outputSchema` before the script reads them.

@@ -7,7 +7,6 @@
 #![allow(dead_code)]
 
 use std::{
-    fs,
     net::SocketAddr,
     path::{Path, PathBuf},
     process::{ExitStatus, Stdio},
@@ -176,6 +175,7 @@ impl RunnerProcess {
     }
 
     /// The runner's child processes, zombies included.
+    #[cfg(target_os = "linux")]
     pub fn children(&self) -> Vec<u32> {
         children_of(self.pid)
     }
@@ -205,8 +205,9 @@ impl RunnerProcess {
 }
 
 /// The child processes of `parent`, zombies included.
+#[cfg(target_os = "linux")]
 pub fn children_of(parent: u32) -> Vec<u32> {
-    let processes = fs::read_dir("/proc").unwrap().filter_map(|entry| {
+    let processes = std::fs::read_dir("/proc").unwrap().filter_map(|entry| {
         let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
         (stat(pid)?.0 == parent).then_some(pid)
     });
@@ -214,9 +215,10 @@ pub fn children_of(parent: u32) -> Vec<u32> {
 }
 
 /// Parent and session of a process, or `None` if it is gone.
+#[cfg(target_os = "linux")]
 pub fn stat(pid: u32) -> Option<(u32, u32)> {
     // `pid (name) state ppid pgrp session …`
-    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
     let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
     let parent = fields.next()?.parse().ok()?;
     let session = fields.nth(1)?.parse().ok()?;

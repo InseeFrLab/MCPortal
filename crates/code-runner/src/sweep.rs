@@ -3,7 +3,8 @@
 //! Killing a worker does not kill what it started: a child that called `setsid()` would survive
 //! the session. Monty starts no process, so only a script that escaped the interpreter does this.
 //! The runner is therefore a *child subreaper*: a process whose parent died becomes its child. Any
-//! child that is not a worker is a leftover, killed and reaped at the end of every session.
+//! child that is not a worker is a leftover, killed and reaped at the end of every session, and when
+//! a worker cannot be launched.
 //!
 //! - [`Workers::spawn`] launches and registers under one lock, which a sweep takes to decide: a
 //!   worker is never seen before it is registered. It is removed only once tokio has reaped it.
@@ -19,17 +20,20 @@
 
 use std::{
     io,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
+    sync::{
+        Arc, Mutex, MutexGuard, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 
 use tokio::{
     process::{Child, Command},
-    task::spawn_blocking,
     time::{sleep, timeout},
 };
 
-/// Longest sweep: past it, the session ends anyway and the next sweep goes on.
+/// Longest sweep. What is left then waits for another one: the end of another session, or a launch
+/// that fails.
 const SWEEP_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Between two passes, time for the killed processes to die.
@@ -54,6 +58,8 @@ pub(crate) struct Workers {
     /// for the old one. It is then there twice, and the new worker stays protected.
     pids: Mutex<Vec<u32>>,
     sweep: bool,
+    /// Whether [`Self::sweep_in_background`] is at work.
+    in_background: AtomicBool,
 }
 
 impl Workers {
@@ -61,6 +67,7 @@ impl Workers {
         Self {
             pids: Mutex::default(),
             sweep,
+            in_background: AtomicBool::new(false),
         }
     }
 
@@ -81,18 +88,29 @@ impl Workers {
         }
     }
 
+    /// Starts a [`Self::sweep`] without waiting for it, unless one started here is in progress.
+    pub(crate) fn sweep_in_background(self: &Arc<Self>) {
+        if !self.in_background.swap(true, Ordering::SeqCst) {
+            let workers = self.clone();
+            tokio::spawn(async move {
+                workers.sweep().await;
+                workers.in_background.store(false, Ordering::SeqCst);
+            });
+        }
+    }
+
     /// Kills and reaps every child of this process that is not a live worker, within
     /// [`SWEEP_TIMEOUT`].
-    pub(crate) async fn sweep(self: &Arc<Self>) {
+    pub(crate) async fn sweep(&self) {
         if !self.sweep {
             return;
         }
         let passes = async {
             let mut found = false;
             loop {
-                let workers = self.clone();
-                // It reads `/proc`: a few milliseconds on a host with many processes.
-                if !spawn_blocking(move || workers.pass()).await?? {
+                // Not in `spawn_blocking`: it needs a new thread, which cannot be created when the
+                // leftovers have used up the pids. `/proc` is in memory: this is short.
+                if !self.pass()? {
                     return io::Result::Ok(found);
                 }
                 found = true;

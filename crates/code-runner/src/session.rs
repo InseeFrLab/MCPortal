@@ -2,9 +2,10 @@
 //!
 //! Whatever ends a session, the order is the same: the worker is killed and reaped, then what it
 //! left behind ([`crate::sweep`]), the line is logged, the permit is released, and only then the
-//! stream ends. So a free permit means that the worker is dead, and a client that saw its stream
-//! end finds the place free. The processes that an escaped worker started are gone too, but only as
-//! far as the sweep can: it is bounded in time, and exists only in the binary, on Linux.
+//! stream ends. So a client that saw its stream end finds the place free, and a free permit means
+//! that the worker is gone. All this is bounded in time, so an escaped worker can leave two things
+//! behind, each logged as an error: itself, dead but impossible to reap, and processes that the
+//! sweep did not get rid of. The sweep exists only in the binary, on Linux.
 //!
 //! All this needs the runner to be alive. If it is killed by SIGKILL, a worker that is computing
 //! can outlive it; in a container, the kernel kills everything with the main process.
@@ -38,6 +39,12 @@ use crate::sweep::Workers;
 
 /// Time left to a worker that closed a pipe to exit by itself, so that its exit code is known.
 const EXIT_GRACE: Duration = Duration::from_secs(2);
+
+/// Time left to a killed worker to be reaped, before a sweep and another try.
+const REAP_TIMEOUT: Duration = Duration::from_millis(500);
+
+/// Tries to reap a killed worker. With the sweeps, an end of session takes at most 7.5 s.
+const REAP_ATTEMPTS: u32 = 3;
 
 /// Time left to the worker to answer the startup check.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
@@ -155,15 +162,7 @@ impl Session {
             () = sleep(limit) => End::SessionTimeout,
         };
 
-        // Fails if the worker has already been reaped. `wait` returns only once it is gone.
-        let _ = self.child.kill().await;
-        if let Err(error) = self.child.wait().await {
-            tracing::error!(%error, "cannot wait for the worker");
-        }
-        // In this order: until it is reaped, a sweep of another session must not touch the worker;
-        // and what it started becomes a child of the runner only when it dies.
-        self.workers.reaped(self.pid);
-        self.workers.sweep().await;
+        end_worker(self.child, self.pid, self.workers).await;
         let exit_code = match end {
             End::WorkerExited(code) => code,
             End::OutOfMemory => Some(OOM_EXIT_CODE),
@@ -173,6 +172,36 @@ impl Session {
         drop(self.permit);
         end.status()
     }
+}
+
+/// Kills and reaps a worker, then sweeps what it left behind.
+///
+/// A dead worker cannot be reaped while another process traces it (`ptrace`), which a process that
+/// it started can do. The sweep kills that one, hence the new tries. In the last resort, the wait
+/// goes on in the background: it must hold neither the permit nor a shutdown.
+async fn end_worker(mut child: Child, pid: u32, workers: Arc<Workers>) {
+    // Fails if the worker has already been reaped.
+    let _ = child.start_kill();
+    for _ in 0..REAP_ATTEMPTS {
+        let reaped = timeout(REAP_TIMEOUT, child.wait()).await;
+        if let Ok(result) = &reaped {
+            if let Err(error) = result {
+                tracing::error!(%error, "cannot wait for the worker");
+            }
+            // Not before: until then, no sweep must touch the worker.
+            workers.reaped(pid);
+        }
+        // What the worker started became a child of the runner when it died.
+        workers.sweep().await;
+        if reaped.is_ok() {
+            return;
+        }
+    }
+    tracing::error!("the worker was killed but cannot be reaped, its place is released");
+    tokio::spawn(async move {
+        let _ = child.wait().await;
+        workers.reaped(pid);
+    });
 }
 
 /// Why a session ended.

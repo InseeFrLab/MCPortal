@@ -10,9 +10,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-use common::{
-    RawClient, Runner, RunnerProcess, children_of, config, eventually, fake_worker, stat, within,
-};
+use common::{RawClient, Runner, RunnerProcess, config, fake_worker, within};
 use monty_proto::grpc::{Cause, SESSION_PATH};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, copy, copy_bidirectional},
@@ -199,86 +197,6 @@ async fn worker_that_cannot_be_launched_gives_its_place_back() {
     }
 }
 
-/// Opens a session of the `escaped` worker. Returns the processes that it started, once they have
-/// left its session, each in one of its own.
-async fn open_escaped(runner: &RunnerProcess) -> (RawClient, u32, Vec<u32>) {
-    let before = runner.children();
-    let client = RawClient::open(runner.addr).await.unwrap();
-    let worker = runner.children().into_iter().find(|p| !before.contains(p));
-    let worker = worker.expect("a new worker");
-    let started = eventually("the worker started its processes", async || {
-        let first = children_of(worker).pop()?;
-        let second = children_of(first).pop()?;
-        let started = vec![first, second];
-        let escaped = started.iter().all(|p| stat(*p).is_some_and(|s| s.1 == *p));
-        escaped.then_some(started)
-    })
-    .await;
-    (client, worker, started)
-}
-
-#[tokio::test]
-async fn process_that_left_the_worker_dies_with_the_session() {
-    let mut runner = RunnerProcess::start(&fake_worker("escaped"), &[]).await;
-    let (mut ended, worker, started) = open_escaped(&runner).await;
-    let (mut other, other_worker, other_started) = open_escaped(&runner).await;
-
-    ended.requests = None;
-    assert_eq!(ended.end().await, None);
-    // Without waiting: the stream ends after the sweep. Not even a zombie is left.
-    for pid in started.iter().chain([&worker]) {
-        assert_eq!(stat(*pid), None, "{pid} is still there");
-    }
-    assert_eq!(runner.children(), [other_worker]);
-    assert!(other_started.iter().all(|pid| stat(*pid).is_some()));
-    other.send("unharmed").await;
-    assert_eq!(other.receive().await.unwrap().unwrap(), "unharmed");
-
-    // Same for a session that ends during a shutdown.
-    runner.terminate().await;
-    runner.log("draining: new sessions refused").await;
-    other.requests = None;
-    assert_eq!(other.end().await, None);
-    assert!(runner.exited().await.success());
-    assert!(other_started.iter().all(|pid| stat(*pid).is_none()));
-    let killed = runner.logs("killed processes left behind by a worker");
-    assert_eq!(killed.len(), 2);
-}
-
-/// Sessions start while others end and sweep. A worker killed before it is registered, or an exit
-/// status taken from tokio, would change the end of a session or log an error.
-#[tokio::test]
-async fn sweeps_do_not_disturb_the_other_sessions() {
-    for worker in ["out_of_memory", "echo"] {
-        let runner = RunnerProcess::start(&fake_worker(worker), &["--max-sessions=16"]).await;
-        let addr = runner.addr;
-        let clients: Vec<_> = (0..16)
-            .map(|_| {
-                tokio::spawn(async move {
-                    for _ in 0..25 {
-                        let mut client = RawClient::open(addr).await.unwrap();
-                        let mut expected = Some(Cause::OutOfMemory);
-                        if worker == "echo" {
-                            client.send("ping").await;
-                            assert_eq!(client.receive().await.unwrap().unwrap(), "ping");
-                            client.requests = None;
-                            expected = None;
-                        }
-                        assert_eq!(client.end().await, expected);
-                    }
-                })
-            })
-            .collect();
-        for client in clients {
-            client.await.unwrap();
-        }
-        assert!(runner.children().is_empty());
-        let output = runner.output().join("\n");
-        assert!(!output.contains("ERROR"), "{output}");
-        assert!(!output.contains("left behind"), "{output}");
-    }
-}
-
 #[tokio::test]
 async fn ctrl_c_lets_the_sessions_finish() {
     let mut runner = RunnerProcess::start(&fake_worker("echo"), &[]).await;
@@ -385,4 +303,155 @@ async fn does_not_start_with_a_worker_that_cannot_run() {
     assert!(!output.status.success());
     let error = String::from_utf8(output.stderr).unwrap();
     assert!(error.contains("cannot be executed"), "{error}");
+}
+
+/// What a worker leaves behind. These tests read `/proc`, and the sweep is for Linux only.
+#[cfg(target_os = "linux")]
+mod leftovers {
+    use super::*;
+    use common::{children_of, eventually, stat};
+
+    /// Opens a session of the `escaped` worker. Returns the processes that it started, once they have
+    /// left its session, each in one of its own.
+    async fn open_escaped(runner: &RunnerProcess) -> (RawClient, u32, Vec<u32>) {
+        let before = runner.children();
+        let client = RawClient::open(runner.addr).await.unwrap();
+        let worker = runner.children().into_iter().find(|p| !before.contains(p));
+        let worker = worker.expect("a new worker");
+        let started = eventually("the worker started its processes", async || {
+            let first = children_of(worker).pop()?;
+            let second = children_of(first).pop()?;
+            let started = vec![first, second];
+            let escaped = started.iter().all(|p| stat(*p).is_some_and(|s| s.1 == *p));
+            escaped.then_some(started)
+        })
+        .await;
+        (client, worker, started)
+    }
+
+    #[tokio::test]
+    async fn process_that_left_the_worker_dies_with_the_session() {
+        let mut runner = RunnerProcess::start(&fake_worker("escaped"), &[]).await;
+        let (mut ended, worker, started) = open_escaped(&runner).await;
+        let (mut other, other_worker, other_started) = open_escaped(&runner).await;
+
+        ended.requests = None;
+        assert_eq!(ended.end().await, None);
+        // Without waiting: the stream ends after the sweep. Not even a zombie is left.
+        for pid in started.iter().chain([&worker]) {
+            assert_eq!(stat(*pid), None, "{pid} is still there");
+        }
+        assert_eq!(runner.children(), [other_worker]);
+        assert!(other_started.iter().all(|pid| stat(*pid).is_some()));
+        other.send("unharmed").await;
+        assert_eq!(other.receive().await.unwrap().unwrap(), "unharmed");
+
+        // Same for a session that ends during a shutdown.
+        runner.terminate().await;
+        runner.log("draining: new sessions refused").await;
+        other.requests = None;
+        assert_eq!(other.end().await, None);
+        assert!(runner.exited().await.success());
+        assert!(other_started.iter().all(|pid| stat(*pid).is_none()));
+        let killed = runner.logs("killed processes left behind by a worker");
+        assert_eq!(killed.len(), 2);
+    }
+
+    /// Sessions start while others end and sweep. A worker killed before it is registered, or an exit
+    /// status taken from tokio, would change the end of a session or log an error.
+    #[tokio::test]
+    async fn sweeps_do_not_disturb_the_other_sessions() {
+        for worker in ["out_of_memory", "echo"] {
+            let runner = RunnerProcess::start(&fake_worker(worker), &["--max-sessions=16"]).await;
+            let addr = runner.addr;
+            let clients: Vec<_> = (0..16)
+                .map(|_| {
+                    tokio::spawn(async move {
+                        for _ in 0..25 {
+                            let mut client = RawClient::open(addr).await.unwrap();
+                            let mut expected = Some(Cause::OutOfMemory);
+                            if worker == "echo" {
+                                client.send("ping").await;
+                                assert_eq!(client.receive().await.unwrap().unwrap(), "ping");
+                                client.requests = None;
+                                expected = None;
+                            }
+                            assert_eq!(client.end().await, expected);
+                        }
+                    })
+                })
+                .collect();
+            for client in clients {
+                client.await.unwrap();
+            }
+            assert!(runner.children().is_empty());
+            let output = runner.output().join("\n");
+            assert!(!output.contains("ERROR"), "{output}");
+            assert!(!output.contains("left behind"), "{output}");
+        }
+    }
+
+    /// Without a sweep, leftovers that use up the pids would prevent every launch for ever: no
+    /// session would start, so none would end and sweep.
+    #[tokio::test]
+    async fn failed_launch_sweeps() {
+        let dir = std::env::temp_dir().join(format!("code-runner-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bin = dir.join("worker");
+        std::os::unix::fs::symlink(fake_worker("orphan"), &bin).unwrap();
+        let runner = RunnerProcess::start(&bin, &[]).await;
+        let mut client = RawClient::open(runner.addr).await.unwrap();
+        client.send("ping").await;
+        client.receive().await.unwrap().unwrap();
+        // The worker, and the process that it abandoned, already a child of the runner.
+        let children = eventually("the orphan is there", async || {
+            Some(runner.children()).filter(|children| children.len() == 2)
+        })
+        .await;
+
+        // The worker can no longer be launched.
+        std::fs::remove_dir_all(&dir).unwrap();
+        let refused = RawClient::open(runner.addr).await.err().expect("a refusal");
+        assert_eq!(Cause::of(&refused), Some(Cause::WorkerUnavailable));
+        let left = eventually("the orphan is gone", async || {
+            Some(runner.children()).filter(|children| children.len() == 1)
+        })
+        .await;
+        assert!(children.contains(&left[0]));
+        client.send("unharmed").await;
+        assert_eq!(client.receive().await.unwrap().unwrap(), "unharmed");
+    }
+
+    /// The worker is dead but cannot be reaped, because a process that it started traces it: the
+    /// sweep kills that one.
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn traced_worker_does_not_hold_its_place() {
+        let mut runner = RunnerProcess::start(&fake_worker("traced"), &["--max-sessions=1"]).await;
+        let mut client = RawClient::open(runner.addr).await.unwrap();
+        client.send("traced").await;
+        assert_eq!(client.receive().await.unwrap().unwrap(), "traced");
+        client.requests = None;
+        assert_eq!(client.end().await, None);
+        assert!(runner.children().is_empty());
+        RawClient::open(runner.addr).await.expect("a free place");
+        runner.terminate().await;
+        assert!(runner.exited().await.success());
+        assert!(!runner.output().join("\n").contains("ERROR"));
+    }
+
+    /// Same, but nothing kills the process that traces, since there is no sweep in the library.
+    #[cfg(target_arch = "x86_64")]
+    #[tokio::test]
+    async fn worker_that_cannot_be_reaped_does_not_hold_its_place() {
+        let mut runner = Runner::start(config(&fake_worker("traced"), 1)).await;
+        let mut client = RawClient::open(runner.addr).await.unwrap();
+        client.send("traced").await;
+        assert_eq!(client.receive().await.unwrap().unwrap(), "traced");
+        client.requests = None;
+        assert_eq!(client.end().await, None);
+        drop(RawClient::open(runner.addr).await.expect("a free place"));
+        runner.shut_down();
+        runner.stopped().await;
+    }
 }
