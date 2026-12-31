@@ -151,6 +151,12 @@ because the tool list depends on the upstreams. The arguments of the gateway's t
 `CallToolArgs` mirrors the protocol shape exactly (`name` + `arguments` as a JSON object):
 the target tool's arguments are only known at runtime, so they are not typed.
 
+Relaying a call is split in two. `Gateway::invoke` resolves, validates, limits, calls and
+records; it returns the upstream response untouched, or an `InvokeError` whose `Display` is
+the message written for the LLM. `Gateway::forward` adapts a client request to it
+(cancellation token, progress token, MRTR fields) and turns the error into an `isError`
+result.
+
 Each `search_tools` result carries the exposed name, server, title, description, full
 `input_schema`, `annotations` and BM25 `score`, plus `output_schema` (the upstream's
 `outputSchema`, as declared) when the tool declares one; the key is omitted otherwise. The
@@ -201,6 +207,9 @@ client ──tools/call {name: "call_tool", arguments: {name, arguments}}──�
   7. upstream result returned as is         upstream error → readable isError
   8. metrics + "tool call" log
 ```
+
+Steps 2 to 8 are `Gateway::invoke`, called through `Gateway::forward`, which turns an
+`InvokeError` into the `isError` result. A direct call to `{server}_{tool}` skips step 1.
 
 The upstream result (`content`, `structuredContent`, `isError`, `_meta`) is never
 re-wrapped: images, embedded resources and structured content go through untouched.
@@ -303,8 +312,8 @@ a cardinality explosion: a call to a name missing from the catalog is counted wi
 characters) only appears in the log (`requested_tool`).
 
 Each relayed call produces a `"message": "tool call"` log with `server`, `tool`, `status`,
-`duration_ms` and `upstream_ms`. Feedback from `send_feedback` carries
-`"label": "FEEDBACK"`.
+`via` (`direct` for a client request), `duration_ms` and `upstream_ms`. Feedback from
+`send_feedback` carries `"label": "FEEDBACK"`.
 
 The endpoint is public and unauthenticated, so free text is capped: `search_tools.query`
 at 500 characters, `send_feedback.author` at 200 and `send_feedback.feedback` at 4000. A
@@ -314,7 +323,7 @@ longer value is rejected with a tool error that tells the LLM to shorten it.
 
 | Level | Where | What is checked |
 | --- | --- | --- |
-| Unit | `#[cfg(test)]` in each module | config, BM25, semaphores, extraction of guide citations, schema compilation |
+| Unit | `#[cfg(test)]` in each module | config, BM25, semaphores, extraction of guide citations, schema compilation, error messages of a relayed call |
 | Integration | `tests/gateway.rs` | end to end with real mock MCP servers: search (including `output_schema`), calls, structured results relayed as is, errors, timeout, saturation, catalog, guide, progress, older clients, graceful shutdown |
 | Guide drift | `tests/guide_drift.rs` (ignored by default) | cited servers enabled in the registry; cited tools present on the real upstreams |
 | Helm chart | `.github/workflows/chart.yml`, `tests/chart_registry.rs` (ignored by default) | rendered manifests valid for Kubernetes, computed timeouts, only the MCP path exposed; rendered registry accepted by `Config::load`; pods replaced on a config change (kind) |
