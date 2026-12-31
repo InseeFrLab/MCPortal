@@ -154,10 +154,33 @@ async fn session_timeout() {
     checkout(runner.addr).await.unwrap();
 }
 
+/// A result over the limit is a clear refusal for the gateway, not a crash.
+#[tokio::test]
+#[ignore = "requires MONTY_BIN"]
+async fn oversize_message_is_named() {
+    let mut config = config(&monty_bin(), 1);
+    config.max_message_mb = 1;
+    let runner = Runner::start(config).await;
+    run(runner.addr, "len('x' * 1_100_000)").await.unwrap();
+    // From the worker, then from the client.
+    let script = format!("len('{}')", "x".repeat(1_100_000));
+    for code in ["'x' * 1_100_000", &script] {
+        let (_pool, mut session) = checkout_when_free(runner.addr).await;
+        let error = feed(&mut session, code).await.unwrap_err();
+        let PoolError::Disconnected { remote, .. } = &error else {
+            panic!("unexpected error: {error:?}");
+        };
+        let remote = remote.as_ref().unwrap();
+        assert_eq!(remote.cause, Some(RemoteCause::ProtocolViolation));
+        let message = remote.status_message.as_deref().unwrap();
+        assert!(message.ends_with("too large"), "{message}");
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires MONTY_BIN"]
 async fn no_process_left() {
-    let runner = RunnerProcess::start(&monty_bin(), &["--session-timeout-seconds=2"]).await;
+    let runner = RunnerProcess::start(&monty_bin(), &["--session-timeout-seconds=8"]).await;
     let suspended = Suspended::start(runner.addr).await;
     let abandoned = Suspended::start(runner.addr).await;
     assert_eq!(runner.children().len(), 2, "one process per script");
@@ -172,10 +195,14 @@ async fn no_process_left() {
     })
     .await;
     // Each one is accounted for.
-    eventually("one line per session", async || {
-        (runner.logs("session").len() == 4).then_some(())
+    let sessions = eventually("one line per session", async || {
+        let sessions = runner.logs("session");
+        (sessions.len() >= 4).then_some(sessions)
     })
     .await;
+    let mut outcomes: Vec<_> = sessions.iter().map(|log| &log["outcome"]).collect();
+    outcomes.sort_by_key(|outcome| outcome.as_str());
+    assert_eq!(outcomes, ["closed", "closed", "closed", "session_timeout"]);
 }
 
 #[tokio::test]

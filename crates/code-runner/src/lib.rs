@@ -8,10 +8,12 @@
 //! - [`config`]: options and environment variables.
 //! - [`server`]: gRPC server, admission (capacity, shutdown) and drain.
 //! - [`session`]: one worker process, from its launch to its death.
+//! - [`sweep`]: the processes that a worker leaves behind.
 
 pub mod config;
 pub mod server;
 pub mod session;
+pub mod sweep;
 
 pub use config::Config;
 pub use server::serve;

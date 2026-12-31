@@ -182,7 +182,8 @@ cargo bench --bench overhead                 # gateway overhead
 ```
 
 The code runner (`crates/code-runner`) also has tests that need the real `monty` binary: see
-[CONTRIBUTING.md](CONTRIBUTING.md#checks-before-the-pull-request).
+[CONTRIBUTING.md](CONTRIBUTING.md#checks-before-the-pull-request). Its options are in
+[ARCHITECTURE.md](ARCHITECTURE.md#code-runner).
 
 Integration tests start real mock MCP servers on random ports: they need no external
 service.

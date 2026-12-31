@@ -1694,6 +1694,7 @@ dependencies = [
  "monty-pool",
  "monty-proto",
  "monty-types",
+ "rustix",
  "serde_json",
  "tokio",
  "tokio-stream",

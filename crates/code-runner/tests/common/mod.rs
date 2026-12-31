@@ -30,7 +30,11 @@ use tokio::{
     time::{Instant, sleep, timeout},
 };
 use tokio_stream::wrappers::ReceiverStream;
-use tonic::{Request, Status, Streaming, client::Grpc, transport::Endpoint};
+use tonic::{
+    Request, Status, Streaming,
+    client::Grpc,
+    transport::{Channel, Endpoint},
+};
 
 /// Upper bound of every wait: only reached when something is broken.
 pub const DEADLINE: Duration = Duration::from_secs(20);
@@ -128,6 +132,8 @@ impl RunnerProcess {
             .env("RUNNER_TEST_SECRET", "hunter2")
             // Must not raise the log level.
             .env("RUST_LOG", "trace")
+            // As a shell does, for `interrupt`.
+            .process_group(0)
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
@@ -171,19 +177,20 @@ impl RunnerProcess {
 
     /// The runner's child processes, zombies included.
     pub fn children(&self) -> Vec<u32> {
-        let processes = fs::read_dir("/proc").unwrap().filter_map(|entry| {
-            let pid: u32 = entry.ok()?.file_name().to_str()?.parse().ok()?;
-            // `pid (name) state ppid …`; a process may vanish in the meantime.
-            let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-            let ppid = stat.rsplit_once(')')?.1.split_whitespace().nth(1)?;
-            (ppid.parse() == Ok(self.pid)).then_some(pid)
-        });
-        processes.collect()
+        children_of(self.pid)
     }
 
     pub async fn terminate(&self) {
-        let pid = self.pid.to_string();
-        let status = Command::new("kill").args(["-TERM", &pid]).status().await;
+        self.kill(&["-TERM", &self.pid.to_string()]).await;
+    }
+
+    /// Ctrl-C in a terminal: a signal to the whole process group.
+    pub async fn interrupt(&self) {
+        self.kill(&["-INT", "--", &format!("-{}", self.pid)]).await;
+    }
+
+    async fn kill(&self, args: &[&str]) {
+        let status = Command::new("kill").args(args).status().await;
         assert!(status.unwrap().success());
     }
 
@@ -197,6 +204,25 @@ impl RunnerProcess {
     }
 }
 
+/// The child processes of `parent`, zombies included.
+pub fn children_of(parent: u32) -> Vec<u32> {
+    let processes = fs::read_dir("/proc").unwrap().filter_map(|entry| {
+        let pid = entry.ok()?.file_name().to_str()?.parse().ok()?;
+        (stat(pid)?.0 == parent).then_some(pid)
+    });
+    processes.collect()
+}
+
+/// Parent and session of a process, or `None` if it is gone.
+pub fn stat(pid: u32) -> Option<(u32, u32)> {
+    // `pid (name) state ppid pgrp session …`
+    let stat = fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+    let mut fields = stat.rsplit_once(')')?.1.split_whitespace().skip(1);
+    let parent = fields.next()?.parse().ok()?;
+    let session = fields.nth(1)?.parse().ok()?;
+    Some((parent, session))
+}
+
 fn collect(
     input: impl AsyncRead + Unpin + Send + 'static,
     output: &Arc<Mutex<Vec<String>>>,
@@ -208,6 +234,12 @@ fn collect(
             output.lock().unwrap().push(line);
         }
     })
+}
+
+pub async fn connect(addr: SocketAddr) -> Result<Channel, Status> {
+    let endpoint = Endpoint::from_shared(format!("http://{addr}")).unwrap();
+    let connected = endpoint.connect().await;
+    connected.map_err(|error| Status::from_error(error.into()))
 }
 
 /// One session stream, whose messages are opaque.
@@ -225,11 +257,11 @@ impl RawClient {
 
     /// Same as [`Self::open`], for any method of the server.
     pub async fn open_path(addr: SocketAddr, path: &'static str) -> Result<Self, Status> {
-        let channel = Endpoint::from_shared(format!("http://{addr}"))
-            .unwrap()
-            .connect()
-            .await
-            .map_err(|error| Status::from_error(error.into()))?;
+        Self::open_on(connect(addr).await?, path).await
+    }
+
+    /// Same as [`Self::open_path`], on a connection that other sessions can share.
+    pub async fn open_on(channel: Channel, path: &'static str) -> Result<Self, Status> {
         let mut grpc = Grpc::new(channel).max_decoding_message_size(usize::MAX);
         grpc.ready().await.unwrap();
         let (requests, outbound) = mpsc::channel(1);

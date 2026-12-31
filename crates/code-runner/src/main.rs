@@ -3,7 +3,7 @@
 
 use anyhow::Context;
 use clap::Parser;
-use mcportal_code_runner::{Config, serve, session::check_worker};
+use mcportal_code_runner::{Config, serve, session::check_worker, sweep::become_subreaper};
 use tokio::{
     net::TcpListener,
     signal::unix::{SignalKind, signal},
@@ -12,7 +12,7 @@ use tracing::Level;
 
 #[tokio::main]
 async fn main() -> anyhow::Result<()> {
-    let config = Config::parse();
+    let mut config = Config::parse();
     // The level is fixed, without RUST_LOG: no dependency can be made to log what it relays.
     tracing_subscriber::fmt()
         .json()
@@ -25,6 +25,8 @@ async fn main() -> anyhow::Result<()> {
     let mut terminate = signal(SignalKind::terminate())?;
     let mut interrupt = signal(SignalKind::interrupt())?;
 
+    // Here and not in the library: this process has no children but the workers.
+    config.sweep = become_subreaper().context("preparing the sweep of leftover processes")?;
     check_worker(&config.monty_bin).await?;
     let listener = TcpListener::bind(config.bind)
         .await
@@ -33,6 +35,7 @@ async fn main() -> anyhow::Result<()> {
         addr = %listener.local_addr()?,
         max_sessions = config.max_sessions,
         session_timeout_seconds = config.session_timeout_seconds,
+        max_message_mb = config.max_message_mb,
         "code runner started"
     );
 

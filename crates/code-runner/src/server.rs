@@ -14,10 +14,7 @@ use std::{
 };
 
 use bytes::Bytes;
-use monty_proto::{
-    MAX_FRAME_LEN,
-    grpc::{BytesCodec, Cause, SESSION_PATH},
-};
+use monty_proto::grpc::{BytesCodec, Cause, SESSION_PATH};
 use tokio::{
     net::TcpListener,
     sync::{Semaphore, oneshot},
@@ -35,13 +32,15 @@ use tower::service_fn;
 use crate::{
     config::Config,
     session::{self, Session},
+    sweep::Workers,
 };
 
 /// At shutdown, time left to the connections to flush once every session is over.
 const FLUSH_GRACE: Duration = Duration::from_secs(5);
 
 /// Relays sessions until `shutdown` completes, then refuses new ones and lets those in progress
-/// finish (within the session timeout). On return after a shutdown, no worker is left.
+/// finish (within the session timeout). On return after a shutdown, every worker is dead and
+/// reaped. What a worker started is too if [`Config::sweep`] is on, as far as [`crate::sweep`] can.
 pub async fn serve(
     listener: TcpListener,
     config: Config,
@@ -49,9 +48,12 @@ pub async fn serve(
 ) -> Result<(), tonic::transport::Error> {
     let keepalive = config.keepalive;
     let max_sessions = config.max_sessions;
+    let session_timeout = Duration::from_secs(config.session_timeout_seconds);
+    let connection_grace = config.connection_grace;
     let relay = Arc::new(Relay {
         permits: Arc::new(Semaphore::new(max_sessions as usize)),
         draining: AtomicBool::new(false),
+        workers: Arc::new(Workers::new(config.sweep)),
         config,
     });
 
@@ -73,6 +75,17 @@ pub async fn serve(
         // Without pings, a gateway pod that vanishes keeps its worker until the session timeout.
         .http2_keepalive_interval(Some(keepalive))
         .http2_keepalive_timeout(Some(keepalive))
+        // A client that answers the pings but no longer reads would keep the last messages of its
+        // session in memory for ever. With both values set, tonic (0.14) sends no GOAWAY after the
+        // age: it only cuts the connection after age + grace, whatever is in progress. So the sum
+        // is what counts, from the opening of the connection. It leaves a full session timeout to
+        // a session opened, killed and flushed within the grace. Clients open one connection per
+        // execution and their session at once, so none comes close to it.
+        .max_connection_age(session_timeout)
+        .max_connection_age_grace(connection_grace)
+        // The default is unlimited. One connection can hold every session, plus the stream that is
+        // refused: without that one, a client would wait instead of receiving `Cause::Capacity`.
+        .max_concurrent_streams(max_sessions.saturating_add(1))
         .serve_with_incoming_shutdown(
             service,
             TcpIncoming::from(listener).with_nodelay(Some(true)),
@@ -80,7 +93,7 @@ pub async fn serve(
         );
     tokio::pin!(server);
 
-    // Every permit is back once every worker is dead.
+    // Every permit is back once every worker is dead and the last sweep is over.
     let sessions_over = async {
         let _ = draining.await;
         let _ = relay.permits.acquire_many(max_sessions).await;
@@ -107,6 +120,7 @@ pub async fn serve(
 struct Relay {
     permits: Arc<Semaphore>,
     draining: AtomicBool,
+    workers: Arc<Workers>,
     config: Config,
 }
 
@@ -120,9 +134,10 @@ impl Relay {
             return Ok(Status::unimplemented("unknown method").into_http());
         }
         // tonic checks the announced length of a message before allocating for it.
+        let max_len = self.config.max_message_len() as usize;
         let mut grpc = Grpc::new(BytesCodec)
-            .max_decoding_message_size(MAX_FRAME_LEN as usize)
-            .max_encoding_message_size(MAX_FRAME_LEN as usize);
+            .max_decoding_message_size(max_len)
+            .max_encoding_message_size(max_len);
         let open = service_fn(move |request: Request<Streaming<Bytes>>| {
             std::future::ready(self.open(request.into_inner()))
         });
@@ -144,11 +159,14 @@ impl Relay {
             return Err(refuse(Cause::ServerShutdown, "runner shutting down"));
         }
         let permit = permit.map_err(|_| refuse(Cause::Capacity, "runner at capacity"))?;
-        let session = Session::launch(&self.config.monty_bin, permit).map_err(|error| {
-            tracing::error!(%error, "cannot launch the worker");
-            refuse(Cause::WorkerUnavailable, "worker unavailable")
-        })?;
+        let workers = self.workers.clone();
+        let session =
+            Session::launch(&self.config.monty_bin, workers, permit).map_err(|error| {
+                tracing::error!(%error, "cannot launch the worker");
+                refuse(Cause::WorkerUnavailable, "worker unavailable")
+            })?;
         let limit = Duration::from_secs(self.config.session_timeout_seconds);
-        Ok(Response::new(session.start(inbound, limit)))
+        let max_len = self.config.max_message_len();
+        Ok(Response::new(session.start(inbound, limit, max_len)))
     }
 }

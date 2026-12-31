@@ -56,6 +56,7 @@ state, no lock on the request path, and the MCP protocol delegated to the offici
 │       ├── src/config.rs    options and environment variables
 │       ├── src/server.rs    gRPC server, admission, drain
 │       ├── src/session.rs   one worker process: launch, relay, kill
+│       ├── src/sweep.rs     kills the processes that a worker leaves behind
 │       └── tests/           relay.rs (fake workers), monty.rs (real Monty)
 ├── tests/
 │   ├── common/mod.rs        mock MCP upstream, gateway startup, test client
@@ -320,23 +321,52 @@ stream opened ──▶ permit? ──no──▶ refused at once (cause `capaci
         relay both ways, until the first of: client closed or lost, worker ended,
                     │                        frame too large, session timeout
                     ▼
-        kill and reap the worker ──▶ log line ──▶ release the permit ──▶ end the stream
+        kill and reap the worker ──▶ sweep ──▶ log line ──▶ release the permit ──▶ end the stream
 ```
 
-- **The permit outlives the process**, never the reverse, and the stream ends last: a client that
+- **The permit outlives the worker**, never the reverse, and the stream ends last: a client that
   saw its stream end finds the place free.
+- **Leftover processes**: Monty starts none, but a script that escaped it could, and `setsid()` would
+  keep them out of reach. The binary is a child subreaper, so such a process becomes its child when
+  the worker dies. The sweep kills and reaps every child that is not a live worker, until none is
+  left or for 2 s. Linux only, and off when the library is embedded, as in the tests.
+  **This is defence in depth, not a guarantee**: an escaped process has the uid of the runner, so it
+  can attack the runner itself, read the other workers through `/proc`, or fork faster than the
+  sweep. The container is the boundary.
+- **Runner killed by SIGKILL**: nothing is cleaned up, and a worker that is computing can outlive it.
+  In a container, the kernel kills every process with the main one; elsewhere, look for remaining
+  `monty subprocess` processes.
 - **The session timeout covers everything**, including a send to a client that stopped reading. A
   slot of the outgoing channel is reserved for the final status, so sending it never waits.
-- **Frame size**: at most `MAX_FRAME_LEN` (256 MiB), checked on the announced length before any
-  allocation, by tonic from the client and by `read_frame` from the worker.
+- **Message size**: at most `--max-message-mb`, checked on the announced length before any
+  allocation, by tonic from the client and by `read_frame` from the worker. Past it, the session ends
+  with the cause `protocol_violation`, in both directions, and a message that says which side sent
+  it. `monty-pool` reports it as `PoolError::Disconnected` with this cause.
+- **Memory**: the runner itself holds up to 6.5 times `--max-message-mb` per session, measured with a
+  client that sends without reading: about 105 MiB per session by default, on top of the workers.
+- **Stalled client**: a client that answers the pings but does not read keeps the last messages of
+  its session in memory after the end. Its connection is cut 30 s after the session timeout, counted
+  from its opening. A session must thus be opened within these 30 s to have its full time: clients
+  open one connection per execution, and use it at once.
+- **Streams per connection**: `--max-sessions` + 1, so that the one in excess is refused with a cause
+  instead of waiting in the client.
 - **Vanished gateway**: HTTP/2 pings every 10 s, with 10 s to answer. Its workers are freed within
   20 s, without waiting for the session timeout.
 - **Startup**: `<monty-bin> --version` must succeed, otherwise the runner exits with an error.
-- **SIGTERM**: new sessions are refused, those in progress finish (at most the session timeout), then
-  the process exits. Connections still open 5 s after the last session are cut.
+- **SIGTERM, Ctrl-C**: new sessions are refused, those in progress finish (at most the session
+  timeout), then the process exits. Connections still open 5 s after the last session are cut.
+  Workers have their own process group, so Ctrl-C in a terminal does not reach them.
 - **Logs**: JSON on standard output, level fixed at `info` (`RUST_LOG` is ignored). They never carry
   the content of a message. The worker's standard error is discarded for the same reason: a panic
   message can quote the script.
+
+| Option | Variable | Default | |
+| --- | --- | --- | --- |
+| `--bind` | `CODE_RUNNER_BIND` | `127.0.0.1:50051` | listening address; no authentication, only the gateway must reach it |
+| `--monty-bin` | `CODE_RUNNER_MONTY_BIN` | `/usr/local/bin/monty` | the `monty` binary |
+| `--max-sessions` | `CODE_RUNNER_MAX_SESSIONS` | `4` | scripts at the same time, at least 1; beyond, refused at once |
+| `--session-timeout-seconds` | `CODE_RUNNER_SESSION_TIMEOUT_SECONDS` | `120` | longest life of a session, at least 1 |
+| `--max-message-mb` | `CODE_RUNNER_MAX_MESSAGE_MB` | `16` | largest message in either direction, in MiB, from 1 to 256 (limit of the protocol). The gateway's `max_tool_result_mb` must stay well below: an encoded result was measured at up to 3.5 times its JSON, and one message can carry several results |
 
 Each stream, refused ones included, produces one `"message": "session"` line:
 
@@ -382,8 +412,8 @@ longer value is rejected with a tool error that tells the LLM to shorten it.
 | Integration | `tests/gateway.rs` | end to end with real mock MCP servers: search (including `output_schema`), calls, structured results relayed as is, errors, timeout, saturation, catalog, guide, progress, older clients, graceful shutdown |
 | Guide drift | `tests/guide_drift.rs` (ignored by default) | cited servers enabled in the registry; cited tools present on the real upstreams |
 | Helm chart | `.github/workflows/chart.yml`, `tests/chart_registry.rs` (ignored by default) | rendered manifests valid for Kubernetes, computed timeouts, only the MCP path exposed; rendered registry accepted by `Config::load`; pods replaced on a config change (kind) |
-| Code runner, relay | `crates/code-runner/tests/relay.rs` | fake workers and a bare gRPC client: every abnormal end of a session frees its place (stalled or vanished client, hung worker, oversize frame), no message content in the logs |
-| Code runner, Monty | `crates/code-runner/tests/monty.rs` (ignored by default, needs `MONTY_BIN`) | real `monty` and `monty-pool` client: script, capacity, abandon, session timeout, no process left, empty environment, SIGTERM during a script |
+| Code runner, relay | `crates/code-runner/tests/relay.rs` | fake workers and a bare gRPC client: every abnormal end of a session frees its place (stalled or vanished client, hung worker, oversize message, stalled connection), leftover processes killed without harm to the other sessions, no message content in the logs |
+| Code runner, Monty | `crates/code-runner/tests/monty.rs` (ignored by default, needs `MONTY_BIN`) | real `monty` and `monty-pool` client: script, capacity, abandon, session timeout, oversize message, no process left, empty environment, SIGTERM during a script |
 | Performance | `benches/overhead.rs` | direct call vs through the gateway |
 
 ## Design decisions

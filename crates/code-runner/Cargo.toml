@@ -24,6 +24,10 @@ anyhow = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# Child subreaper, kill and waitpid without `unsafe` (`src/sweep.rs`).
+rustix = { version = "1.1", features = ["process"] }
+
 [dev-dependencies]
 monty-pool = "=1.7.0"
 # Raw gRPC client, for what monty-pool never does (stop reading, oversize frames).
