@@ -40,7 +40,7 @@ use std::{
 };
 
 use arc_swap::ArcSwap;
-use rmcp::model::Tool;
+use rmcp::model::{JsonObject, Tool};
 use tokio_util::sync::CancellationToken;
 
 use crate::{
@@ -62,6 +62,10 @@ pub struct ToolEntry {
     /// JSON Schema validator compiled from `inputSchema` (None if the schema is invalid:
     /// the upstream is then left to validate by itself).
     pub validator: Option<Arc<jsonschema::Validator>>,
+    /// JSON Schema validator compiled from `outputSchema`; None if the tool declares none or
+    /// if it cannot be compiled. Not used to validate `call_tool` responses, which are
+    /// relayed as is.
+    pub output_validator: Option<Arc<jsonschema::Validator>>,
 }
 
 /// Immutable catalog: every exposed tool + the search index.
@@ -158,17 +162,7 @@ impl AppState {
                     tracing::error!(tool = %name, server = upstream.name(), "duplicate exposed tool name, ignored");
                     continue;
                 }
-                let mut exposed = tool.clone();
-                exposed.name = name.clone().into();
-                tools.insert(
-                    name,
-                    ToolEntry {
-                        server: upstream.name().to_owned(),
-                        upstream_name: tool.name.to_string(),
-                        validator: compile_validator(tool),
-                        tool: exposed,
-                    },
-                );
+                tools.insert(name, tool_entry(upstream.name(), tool));
             }
         }
 
@@ -261,15 +255,163 @@ fn server_text(upstream: &Upstream) -> String {
     parts.join(" ")
 }
 
-/// Compiles a tool's input JSON Schema. A schema that cannot be compiled is not blocking:
-/// log it and let the upstream validate.
-fn compile_validator(tool: &Tool) -> Option<Arc<jsonschema::Validator>> {
-    let schema = serde_json::Value::Object((*tool.input_schema).clone());
+/// Builds the catalog entry of an upstream tool: exposed name and compiled schemas.
+fn tool_entry(server: &str, tool: &Tool) -> ToolEntry {
+    let mut exposed = tool.clone();
+    exposed.name = exposed_name(server, &tool.name).into();
+    ToolEntry {
+        server: server.to_owned(),
+        upstream_name: tool.name.to_string(),
+        validator: compile_schema(server, &tool.name, SchemaKind::Input, &tool.input_schema),
+        output_validator: tool
+            .output_schema
+            .as_deref()
+            .and_then(|schema| compile_schema(server, &tool.name, SchemaKind::Output, schema)),
+        tool: exposed,
+    }
+}
+
+/// Which schema of a tool is compiled (only changes the log message).
+#[derive(Clone, Copy)]
+enum SchemaKind {
+    Input,
+    Output,
+}
+
+/// Compiles one of a tool's JSON Schemas, whatever its root (object, array, primitive:
+/// SEP-2106). A schema that cannot be compiled is not blocking: log it and keep the tool
+/// (for `inputSchema`, the upstream is then left to validate by itself).
+///
+/// No external `$ref` is fetched: `jsonschema` is built without `resolve-http` and
+/// `resolve-file`, so such a reference makes the compilation fail instead.
+fn compile_schema(
+    server: &str,
+    tool: &str,
+    kind: SchemaKind,
+    schema: &JsonObject,
+) -> Option<Arc<jsonschema::Validator>> {
+    let schema = serde_json::Value::Object(schema.clone());
     match jsonschema::validator_for(&schema) {
         Ok(v) => Some(Arc::new(v)),
         Err(e) => {
-            tracing::warn!(tool = %tool.name, error = %e, "inputSchema cannot be compiled, validation delegated to the upstream");
+            match kind {
+                SchemaKind::Input => tracing::warn!(
+                    server,
+                    tool,
+                    error = %e,
+                    "inputSchema cannot be compiled, validation delegated to the upstream"
+                ),
+                SchemaKind::Output => {
+                    tracing::warn!(server, tool, error = %e, "outputSchema cannot be compiled")
+                }
+            }
             None
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// An upstream tool with a fixed input schema and an optional output schema.
+    fn tool(name: &str, output_schema: Option<Value>) -> Tool {
+        let mut value = json!({
+            "name": name,
+            "inputSchema": {"type": "object", "properties": {"q": {"type": "string"}}},
+        });
+        if let Some(schema) = output_schema {
+            value["outputSchema"] = schema;
+        }
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn entry(server: &str, name: &str, output_schema: Option<Value>) -> ToolEntry {
+        tool_entry(server, &tool(name, output_schema))
+    }
+
+    #[test]
+    fn valid_output_schema_is_compiled() {
+        let schema = json!({"type": "object", "properties": {"n": {"type": "integer"}}});
+        let e = entry("srv", "t", Some(schema));
+        let validator = e.output_validator.expect("compiled");
+        assert!(validator.is_valid(&json!({"n": 1})));
+        assert!(!validator.is_valid(&json!({"n": "one"})));
+        assert_eq!(e.tool.name, "srv_t");
+        assert!(e.validator.is_some());
+    }
+
+    #[test]
+    fn missing_output_schema_gives_no_validator() {
+        let e = entry("srv", "t", None);
+        assert!(e.output_validator.is_none());
+        assert!(e.tool.output_schema.is_none());
+    }
+
+    #[test]
+    fn invalid_output_schema_keeps_the_tool_and_its_declaration() {
+        let e = entry("srv", "t", Some(json!({"type": 12})));
+        assert!(e.output_validator.is_none());
+        // The declaration is kept as is (it is still returned by search_tools).
+        assert_eq!(e.tool.output_schema.as_deref().unwrap()["type"], 12);
+        assert!(e.validator.is_some());
+    }
+
+    #[test]
+    fn pydantic_output_schema_with_local_refs_is_compiled() {
+        let schema = json!({
+            "$defs": {
+                "Item": {
+                    "type": "object",
+                    "properties": {"id": {"type": "string"}},
+                    "required": ["id"],
+                },
+            },
+            "type": "object",
+            "properties": {"results": {"type": "array", "items": {"$ref": "#/$defs/Item"}}},
+            "required": ["results"],
+        });
+        let validator = entry("srv", "t", Some(schema))
+            .output_validator
+            .expect("compiled");
+        assert!(validator.is_valid(&json!({"results": [{"id": "a"}]})));
+        assert!(!validator.is_valid(&json!({"results": [{}]})));
+    }
+
+    #[test]
+    fn non_object_root_output_schemas_are_compiled() {
+        // SEP-2106: the root of an outputSchema can be an array, a primitive…
+        let array = json!({"type": "array", "items": {"type": "string"}});
+        let validator = entry("srv", "t", Some(array))
+            .output_validator
+            .expect("array root");
+        assert!(validator.is_valid(&json!(["a", "b"])));
+        assert!(!validator.is_valid(&json!({"a": 1})));
+
+        let integer = json!({"type": "integer"});
+        let validator = entry("srv", "t", Some(integer))
+            .output_validator
+            .expect("integer root");
+        assert!(validator.is_valid(&json!(3)));
+        assert!(!validator.is_valid(&json!("3")));
+    }
+
+    #[test]
+    fn remote_refs_are_not_fetched() {
+        // Built without `resolve-http` / `resolve-file`: compilation fails without any
+        // network or file access.
+        for (uri, feature) in [
+            ("https://example.invalid/schema.json", "resolve-http"),
+            ("file:///etc/passwd", "resolve-file"),
+        ] {
+            let schema = json!({"$ref": uri});
+            let e = entry("srv", "t", Some(schema.clone()));
+            assert!(e.output_validator.is_none(), "{uri}");
+            // The failure comes from the disabled feature, not from a network/file error.
+            let error = jsonschema::validator_for(&schema).unwrap_err().to_string();
+            assert!(error.contains(feature), "{uri}: {error}");
         }
     }
 }
