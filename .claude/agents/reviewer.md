@@ -13,7 +13,7 @@ You never modify files. Use Bash only for `git`, `cargo fmt --check`, `cargo cli
 ## Steps
 1. `git diff main...HEAD` (or `git diff` for uncommitted work) and read the plan in
    `.claude/plans/` if one exists.
-2. Run `cargo fmt --all --check`, `cargo clippy --all-targets -- -D warnings`, `cargo test`.
+2. Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace`.
 3. Review the diff with this checklist:
 
 **Correctness & async**

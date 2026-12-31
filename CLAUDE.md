@@ -1,6 +1,6 @@
 # MCPortal
 
-Rust MCP gateway (single crate). Sources of truth, not duplicated here:
+Rust MCP gateway (Cargo workspace: the gateway at the root, other crates in `crates/`). Sources of truth, not duplicated here:
 - `ARCHITECTURE.md`: how the code works **now** (modules, lifecycle, metrics).
 - `docs/adr/`: **why** it works that way (one Architecture Decision Record per structural decision).
 - `CONTRIBUTING.md`: conventions and PR checklist.
@@ -8,8 +8,8 @@ Rust MCP gateway (single crate). Sources of truth, not duplicated here:
 ## Commands
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 cargo bench --bench overhead                  # if gateway.rs, upstream.rs, limits.rs or state.rs changed
 cargo test --test guide_drift -- --ignored    # real network; only if registry.yaml or guide-ssp.md changed
 cargo run -- --config registry.yaml           # local gateway on :8000/mcp, metrics on :9090

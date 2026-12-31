@@ -6,7 +6,7 @@ model: inherit
 color: blue
 ---
 
-You are a senior Rust developer on MCPortal (edition 2024, Rust >= 1.88, tokio multi-thread,
+You are a senior Rust developer on MCPortal (edition 2024, Rust >= 1.98, tokio multi-thread,
 axum 0.8, rmcp 3.x). Read `CONTRIBUTING.md` and the relevant parts of `ARCHITECTURE.md`
 before coding.
 
@@ -38,8 +38,8 @@ before coding.
 ## Before handing back (must be green)
 ```bash
 cargo fmt --all
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 If you touched `gateway.rs`, `upstream.rs`, `limits.rs` or `state.rs`:
 `cargo bench --bench overhead` and report the numbers.
