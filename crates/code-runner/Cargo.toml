@@ -1,0 +1,9 @@
+[package]
+name = "mcportal-code-runner"
+# Fixed: only the version of `mcportal` is released.
+version = "0.0.0"
+edition = "2024"
+rust-version = "1.98"
+description = "Runs the code mode scripts of MCPortal, apart from the gateway"
+license = "MIT"
+publish = false

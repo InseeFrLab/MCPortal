@@ -61,7 +61,7 @@ jobs:
           done
 
       - name: Tests
-        run: cargo test --locked
+        run: cargo test --workspace --locked
 
   docker:
     needs: test

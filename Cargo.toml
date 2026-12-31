@@ -2,8 +2,14 @@
 name = "mcportal"
 version = "0.2.0"
 edition = "2024"
+rust-version = "1.98"
 description = "MCP gateway that aggregates several MCP servers behind search_tools / call_tool"
 license = "MIT"
+
+# Keep [package] first, with a literal version: CI reads the first `version` line of this file.
+# At the root, cargo commands without --workspace only target `mcportal`.
+[workspace]
+members = [".", "crates/*"]
 
 [dependencies]
 rmcp = { version = "3.9.0", features = ["server", "client", "macros", "schemars", "transport-streamable-http-server", "transport-streamable-http-client-reqwest", "reqwest"] }

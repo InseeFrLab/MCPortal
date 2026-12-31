@@ -10,6 +10,8 @@ COPY Cargo.toml Cargo.lock ./
 COPY src ./src
 # benches/ and tests/ are not needed for the binary, but Cargo.toml declares the bench.
 COPY benches ./benches
+# The other workspace members are not built here, but cargo needs every member's manifest.
+COPY crates ./crates
 RUN cargo build --release --locked
 
 FROM gcr.io/distroless/cc-debian13:nonroot

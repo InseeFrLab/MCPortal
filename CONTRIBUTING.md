@@ -22,14 +22,14 @@ directly.
 
 ## Setting up the environment
 
-- Rust 1.88 or newer (`rustup update stable`), with `rustfmt` and `clippy`.
+- Rust 1.98 or newer (`rustup update stable`), with `rustfmt` and `clippy`.
 - No system dependency is required (TLS via rustls).
 
 ```bash
 git clone <repository-url>
 cd MCPortal
 cargo build
-cargo test
+cargo test --workspace
 ```
 
 To run the gateway locally: `cargo run -- --config registry.yaml`.
@@ -65,8 +65,8 @@ docs: document the gateway.http key
 
 ```bash
 cargo fmt --all --check
-cargo clippy --all-targets -- -D warnings
-cargo test
+cargo clippy --workspace --all-targets -- -D warnings
+cargo test --workspace
 ```
 
 If you touch the call path (`gateway.rs`, `upstream.rs`, `limits.rs`, `state.rs`), also run

@@ -17,3 +17,5 @@ request, `Accepted` when merged. An accepted ADR is not rewritten: supersede it.
 | [0007](0007-catalog-as-resources.md) | Catalog as resources rather than tools | Accepted |
 | [0008](0008-prometheus-metrics.md) | Prometheus metrics on top of logs | Accepted |
 | [0009](0009-no-upstream-sse-transport.md) | Upstream `sse` transport not supported | Accepted |
+| [0010](0010-code-mode-separate-runner.md) | Code mode: scripts run by Monty in a separate runner | Accepted |
+| [0011](0011-code-mode-crates.md) | Cargo workspace for the code mode | Accepted |

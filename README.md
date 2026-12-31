@@ -48,7 +48,7 @@ without consuming context.
 
 ## Quick start
 
-Requirements: Rust 1.88 or newer (2024 edition). No system dependency: TLS goes through
+Requirements: Rust 1.98 or newer (2024 edition). No system dependency: TLS goes through
 rustls, without OpenSSL.
 
 ```bash
@@ -176,7 +176,7 @@ GitHub Release.
 ## Tests and measurements
 
 ```bash
-cargo test                                   # unit and integration tests (no network)
+cargo test --workspace                       # unit and integration tests (no network)
 cargo test --test guide_drift -- --ignored   # guide consistency with the registry and real upstreams
 cargo bench --bench overhead                 # gateway overhead
 ```
@@ -215,8 +215,8 @@ Contributions are welcome: bug reports, feature ideas, documentation or code.
 
    ```bash
    cargo fmt --all --check
-   cargo clippy --all-targets -- -D warnings
-   cargo test
+   cargo clippy --workspace --all-targets -- -D warnings
+   cargo test --workspace
    ```
 
 4. Open a pull request against `main`.

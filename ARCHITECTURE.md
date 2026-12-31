@@ -5,8 +5,8 @@ the [README](README.md). Design choices and their rationale are recorded as
 [Architecture Decision Records](docs/adr/README.md), summarized in
 [Design decisions](#design-decisions).
 
-Guiding principle: **simplicity first**. A single crate, an immutable shared state, no lock
-on the request path, and the MCP protocol delegated to the official SDK
+Guiding principle: **simplicity first**. The whole gateway in one crate, an immutable shared
+state, no lock on the request path, and the MCP protocol delegated to the official SDK
 [`rmcp`](https://crates.io/crates/rmcp).
 
 ## Overview
@@ -33,7 +33,7 @@ on the request path, and the MCP protocol delegated to the official SDK
 
 ```text
 .
-├── Cargo.toml
+├── Cargo.toml               package `mcportal` (the gateway) and workspace root
 ├── registry.yaml            demo registry
 ├── guide-ssp.md             deployment-specific guide (served after the generic guide)
 ├── src/
@@ -50,6 +50,8 @@ on the request path, and the MCP protocol delegated to the official SDK
 │   ├── limits.rs            concurrency semaphores
 │   ├── server.rs            axum routers, /health, /ready, /metrics, graceful shutdown
 │   └── telemetry.rs         tracing logs (JSON) + Prometheus export, metric names
+├── crates/
+│   └── code-runner/         `mcportal-code-runner`: skeleton, runs nothing yet
 ├── tests/
 │   ├── common/mod.rs        mock MCP upstream, gateway startup, test client
 │   ├── gateway.rs           end-to-end tests (client → gateway → mock upstream)
@@ -64,6 +66,13 @@ on the request path, and the MCP protocol delegated to the official SDK
 
 All the logic lives in the **library** (`src/lib.rs`); `main.rs` only wires things
 together. This is what lets the tests and the benchmark start a real in-memory gateway.
+
+The repository is a Cargo workspace
+([ADR-0011](docs/adr/0011-code-mode-crates.md)). The root package is the gateway, and the only
+one built by default and shipped in the image; `--workspace` covers the crates in `crates/`
+too. `mcportal-code-runner` will run the scripts of the code mode
+([ADR-0010](docs/adr/0010-code-mode-separate-runner.md)); for now its binary only exits with
+an error, and the gateway does not use it.
 
 ## Modules
 
@@ -345,6 +354,8 @@ with full knowledge of the trade-offs. Summary:
 | [0007](docs/adr/0007-catalog-as-resources.md) | Catalog exposed as resources | Catalog tools, hand-written inventory |
 | [0008](docs/adr/0008-prometheus-metrics.md) | Prometheus metrics on a private port | Metrics computed from logs |
 | [0009](docs/adr/0009-no-upstream-sse-transport.md) | No upstream `sse` transport | Implementing a deprecated transport |
+| [0010](docs/adr/0010-code-mode-separate-runner.md) | Code mode scripts run by Monty in a separate runner | Monty subprocess in the gateway pod |
+| [0011](docs/adr/0011-code-mode-crates.md) | Cargo workspace for the code mode | Everything in the root crate |
 
 ## Overhead measurement
 
