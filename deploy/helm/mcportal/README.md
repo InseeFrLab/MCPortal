@@ -5,15 +5,8 @@ Deploys the [MCPortal](https://github.com/InseeFrLab/MCPortal) gateway. Requires
 
 ## Installation
 
-> [!IMPORTANT]
-> Until the release that follows 0.1.0, **the default image does not start**: image `0.1.0`
-> needs a newer glibc than its base provides. Set `image.tag` to a later image, as below. The
-> chart is not published on GHCR yet either: install it from a checkout.
-
 ```yaml
 # values.yaml
-image:
-  tag: sha-f92e203   # remove once a version later than 0.1.0 is released
 registry:
   gateway:
     name: My gateway
@@ -27,12 +20,11 @@ ingress:
 ```
 
 ```bash
+helm upgrade --install mcportal oci://ghcr.io/inseefrlab/charts/mcportal \
+  --version 0.2.0 -f values.yaml
+
 # From a checkout of the repository:
 helm upgrade --install mcportal deploy/helm/mcportal -f values.yaml
-
-# Released version:
-helm upgrade --install mcportal oci://ghcr.io/inseefrlab/charts/mcportal \
-  --version X.Y.Z -f values.yaml
 ```
 
 If you copy an existing `registry.yaml`, remove `gateway.http.allowed_hosts` or set it to the
@@ -47,7 +39,7 @@ Every value is documented in [`values.yaml`](values.yaml).
 | --- | --- | --- |
 | `registry` | no server | content of `registry.yaml`, passed through as is; keys documented in [`src/config.rs`](https://github.com/InseeFrLab/MCPortal/blob/main/src/config.rs) |
 | `guide` | `""` | deployment guide in Markdown, e.g. `--set-file guide=guide.md` |
-| `image.tag` | the chart's `appVersion` | image version (`0.1.0` does not start, see above) |
+| `image.tag` | the chart's `appVersion` | image version (`0.1.0` does not start: use `0.2.0` or later) |
 | `replicaCount` | `2` | number of pods (the gateway is stateless) |
 | `ingress.enabled`, `ingress.host` | `false`, `""` | exposes the MCP path, and only that path |
 | `ingress.tls.secretName` | `<fullname>-tls` | TLS certificate |

@@ -3,11 +3,6 @@
 #   helm upgrade --install <release> deploy/helm/mcportal -f deploy/values-ssp.yaml
 #
 # To replace the former raw manifest, follow "Migration" in deploy/helm/mcportal/README.md.
-image:
-  # Not the chart's default (0.1.0): that image needs a newer glibc than its base provides and
-  # fails at startup. Remove this override once a later version is released.
-  tag: sha-ed004c1
-
 replicaCount: 2
 
 registry:

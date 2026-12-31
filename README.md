@@ -133,8 +133,6 @@ the Ingress host: the localhost list above would reject requests from the Ingres
 
 ```yaml
 # values.yaml
-image:
-  tag: sha-f92e203   # image 0.1.0 does not start; remove once a later version is released
 registry:
   gateway: {name: SSP Gateway}
   servers:
@@ -145,10 +143,9 @@ ingress:
 ```
 
 ```bash
-# From a checkout. Once a version later than 0.1.0 is released, the chart is also published:
-# replace the path with `oci://ghcr.io/inseefrlab/charts/mcportal --version X.Y.Z`.
 # To serve a deployment guide, add `--set-file guide=<file>.md`.
-helm upgrade --install mcportal deploy/helm/mcportal -f values.yaml
+helm upgrade --install mcportal oci://ghcr.io/inseefrlab/charts/mcportal \
+  --version 0.2.0 -f values.yaml
 ```
 
 The [chart README](deploy/helm/mcportal/README.md) covers the main values, upgrades and the

@@ -2,8 +2,7 @@
 
 image:
   repository: ghcr.io/inseefrlab/mcportal
-  # Defaults to the chart's appVersion. Image 0.1.0 does not start (it needs a newer glibc than
-  # its base provides): until the next release, set a later tag such as sha-f92e203.
+  # Defaults to the chart's appVersion.
   tag: ""
   pullPolicy: IfNotPresent
 # Pull secrets of a private registry, e.g. [{name: my-secret}].
