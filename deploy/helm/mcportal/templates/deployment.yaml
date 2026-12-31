@@ -1,0 +1,89 @@
+{{- $metricsEnabled := eq (include "mcportal.metricsEnabled" .) "true" -}}
+{{- $podLabels := mergeOverwrite (deepCopy (.Values.podLabels | default dict)) (include "mcportal.labels" . | fromYaml) -}}
+{{- $checksum := include (print $.Template.BasePath "/configmap.yaml") . | sha256sum -}}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "mcportal.fullname" . }}
+  labels:
+    {{- include "mcportal.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount | int }}
+  selector:
+    matchLabels:
+      {{- include "mcportal.selectorLabels" . | nindent 6 }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate: {maxUnavailable: 0, maxSurge: 1}
+  template:
+    metadata:
+      labels:
+        {{- toYaml $podLabels | nindent 8 }}
+      annotations:
+        # No hot reload: a config change must replace the pods.
+        {{- toYaml (mergeOverwrite (deepCopy (.Values.podAnnotations | default dict)) (dict "checksum/config" $checksum)) | nindent 8 }}
+    spec:
+      # Must exceed the preStop + the largest upstream `timeout`, to let in-flight calls finish.
+      {{- if kindIs "invalid" .Values.terminationGracePeriodSeconds }}
+      terminationGracePeriodSeconds: {{ add (include "mcportal.maxCallSeconds" .) 5 10 }}
+      {{- else }}
+      terminationGracePeriodSeconds: {{ .Values.terminationGracePeriodSeconds | int }}
+      {{- end }}
+      automountServiceAccountToken: false   # the gateway never calls the Kubernetes API
+      enableServiceLinks: false             # nor needs the variables of the other Services
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsNonRoot: true                  # distroless :nonroot image (uid 65532)
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: mcportal
+          image: {{ printf "%s:%s" .Values.image.repository (default .Chart.AppVersion .Values.image.tag) | quote }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          # MCPORTAL_CONFIG=/config/registry.yaml is already set in the image.
+          ports:
+            - {name: mcp, containerPort: 8000}
+            {{- if $metricsEnabled }}
+            - {name: metrics, containerPort: {{ include "mcportal.metricsPort" . }}}
+            {{- end }}
+          volumeMounts:
+            - {name: config, mountPath: /config, readOnly: true}
+          livenessProbe:            # the process responds (does not depend on upstreams)
+            httpGet: {path: {{ include "mcportal.healthPath" . | quote }}, port: mcp}
+            periodSeconds: 10
+          readinessProbe:           # first load done, and not shutting down
+            httpGet: {path: /ready, port: mcp}
+            periodSeconds: 5
+          lifecycle:
+            # Gives the ingress time to remove the pod before SIGTERM.
+            preStop:
+              sleep: {seconds: 5}
+          {{- with .Values.resources }}
+          resources:
+            {{- toYaml . | nindent 12 }}
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+      volumes:
+        - name: config
+          configMap: {name: {{ include "mcportal.fullname" . }}-config}
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.affinity }}
+      affinity:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.topologySpreadConstraints }}
+      topologySpreadConstraints:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

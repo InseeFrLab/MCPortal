@@ -1,0 +1,247 @@
+name: Helm chart
+
+# - lint: renders the chart with every set of values, validates the manifests, and checks that
+#   the gateway accepts the rendered registry.
+# - install: installs then upgrades the chart in a throwaway kind cluster.
+#
+# The chart is published by docker.yml, on version tags.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'deploy/**'
+      - 'src/config.rs'
+      - 'tests/chart_registry.rs'
+      - 'Cargo.toml'
+      - '.github/workflows/chart.yml'
+  pull_request:
+    paths:
+      - 'deploy/**'
+      - 'src/config.rs'
+      - 'tests/chart_registry.rs'
+      - 'Cargo.toml'
+      - '.github/workflows/chart.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: chart-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CHART: deploy/helm/mcportal
+  HELM_VERSION: v3.22.2
+  HELM_SHA256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+
+# An explicit `bash` adds `-o pipefail` to the default shell options.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  lint:
+    runs-on: ubuntu-latest
+    env:
+      KUBECONFORM_VERSION: v0.8.0
+      KUBECONFORM_SHA256: 9bc2bffbf71f261128533edaf912153948b7ff238f9a531ae6d34466ec287883
+      YQ_VERSION: v4.55.1
+      YQ_SHA256: 6e92be74575f4a03255b0aff9f7fcba37071a26c955387d4f62ca21ed4e190e9
+      # Lowest version accepted by the chart (kubeVersion).
+      KUBERNETES_VERSION: 1.30.0
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helm, kubeconform and yq
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          curl -fsSL -o helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          curl -fsSL -o kubeconform.tgz "https://github.com/yannh/kubeconform/releases/download/${KUBECONFORM_VERSION}/kubeconform-linux-amd64.tar.gz"
+          curl -fsSL -o bin/yq "https://github.com/mikefarah/yq/releases/download/${YQ_VERSION}/yq_linux_amd64"
+          sha256sum --check --strict <<EOF
+          ${HELM_SHA256}  helm.tgz
+          ${KUBECONFORM_SHA256}  kubeconform.tgz
+          ${YQ_SHA256}  bin/yq
+          EOF
+          tar -xzf helm.tgz -C bin --strip-components=1 linux-amd64/helm
+          tar -xzf kubeconform.tgz -C bin kubeconform
+          chmod +x bin/yq
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Check chart version matches Cargo.toml
+        run: |
+          crate_version=$(grep -m1 '^version' Cargo.toml | cut -d'"' -f2)
+          for key in version appVersion; do
+            chart_version=$(yq ".$key" "$CHART/Chart.yaml")
+            if [ "$chart_version" != "$crate_version" ]; then
+              echo "::error::Chart.yaml $key $chart_version does not match Cargo.toml version $crate_version"
+              exit 1
+            fi
+          done
+
+      - name: Lint, render and validate every set of values
+        run: |
+          for values in "$CHART"/ci/*.yaml deploy/values-ssp.yaml; do
+            echo "::group::$values"
+            out="$RUNNER_TEMP/render/$(basename "$values" .yaml)"
+            mkdir -p "$out/config"
+            helm lint --strict "$CHART" -f "$values"
+            helm template mcportal "$CHART" -f "$values" > "$out/manifests.yaml"
+            kubeconform -strict -ignore-missing-schemas -summary \
+              -kubernetes-version "$KUBERNETES_VERSION" "$out/manifests.yaml"
+            # Same files as in the pod's /config (registry.yaml, and guide.md when set).
+            keys=$(yq 'select(.kind == "ConfigMap") | .data | keys | .[]' "$out/manifests.yaml")
+            for key in $keys; do
+              KEY="$key" yq 'select(.kind == "ConfigMap") | .data[strenv(KEY)]' \
+                "$out/manifests.yaml" > "$out/config/$key"
+            done
+            echo "::endgroup::"
+          done
+
+      - name: Check the rendered manifests
+        run: |
+          render() { helm template mcportal "$CHART" -f "$CHART/ci/full-values.yaml" "$@"; }
+          check() {
+            if [ "$2" != "$3" ]; then
+              echo "::error::$1: expected '$3', got '$2'"
+              exit 1
+            fi
+            echo "ok: $1 = $3"
+          }
+          full="$RUNNER_TEMP/render/full-values/manifests.yaml"
+          grace='select(.kind == "Deployment") | .spec.template.spec.terminationGracePeriodSeconds'
+          checksum='select(.kind == "Deployment") | .spec.template.metadata.annotations["checksum/config"]'
+
+          # Slowest server: 45 s.
+          check "grace period" "$(yq "$grace" "$full")" 60
+          check "proxy-read-timeout" "$(yq 'select(.kind == "Ingress") | .metadata.annotations["nginx.ingress.kubernetes.io/proxy-read-timeout"]' "$full")" 60
+          # Without it, the other server declares no timeout: 30 s.
+          check "grace period, slow server disabled" "$(render --set 'registry.servers[1].enabled=false' | yq "$grace")" 45
+
+          # /health, /ready and /metrics must never be exposed.
+          check "Ingress paths" "$(yq 'select(.kind == "Ingress") | .spec.rules[].http.paths[] | .pathType + " " + .path' "$full")" "Exact /mcp"
+          check "Ingress rule hosts" "$(yq 'select(.kind == "Ingress") | .spec.rules[].host' "$full")" mcportal.example.org
+          check "Ingress TLS hosts" "$(yq 'select(.kind == "Ingress") | .spec.tls[].hosts[]' "$full")" mcportal.example.org
+
+          # Every selector must match the pods (or, for the ServiceMonitor, the Service).
+          labels() { yq "select(.kind == \"$1\") | $2 | to_entries | .[] | .key + \"=\" + .value" "$full" | sort; }
+          pod_labels=$(labels Deployment .spec.template.metadata.labels)
+          service_labels=$(labels Service .metadata.labels)
+          selects() {
+            selector=$(labels "$1" "$2")
+            check "$1 selector size" "$(wc -l <<< "$selector")" 3
+            check "$1 selector labels missing from its target" "$(comm -23 <(echo "$selector") <(echo "$3"))" ""
+          }
+          selects Deployment .spec.selector.matchLabels "$pod_labels"
+          selects Service .spec.selector "$pod_labels"
+          selects PodDisruptionBudget .spec.selector.matchLabels "$pod_labels"
+          selects ServiceMonitor .spec.selector.matchLabels "$service_labels"
+
+          # A registry change must restart the pods; rendering twice must not.
+          before=$(yq "$checksum" "$full")
+          [[ "$before" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::invalid checksum/config '$before'"; exit 1; }
+          check "checksum/config, same values" "$(render | yq "$checksum")" "$before"
+          after=$(render --set registry.gateway.name=Changed | yq "$checksum")
+          [[ "$after" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::invalid checksum/config '$after'"; exit 1; }
+          if [ "$before" = "$after" ]; then
+            echo "::error::checksum/config does not change with the registry"
+            exit 1
+          fi
+
+          # Nothing about metrics when Prometheus is disabled in the registry.
+          no_metrics="$RUNNER_TEMP/render/no-metrics.yaml"
+          render --set registry.gateway.metrics.prometheus.enabled=false > "$no_metrics"
+          check "ServiceMonitors without metrics" "$(yq 'select(.kind == "ServiceMonitor") | .kind' "$no_metrics")" ""
+          check "container ports without metrics" "$(yq 'select(.kind == "Deployment") | .spec.template.spec.containers[].ports[].name' "$no_metrics")" mcp
+          check "Service ports without metrics" "$(yq 'select(.kind == "Service") | .spec.ports[].name' "$no_metrics")" mcp
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check that the gateway accepts every rendered registry
+        run: |
+          for registry in "$RUNNER_TEMP"/render/*/config/registry.yaml; do
+            echo "$registry"
+            # `grep`: a renamed test must not turn this step into a no-op.
+            MCPORTAL_RENDERED_REGISTRY="$registry" \
+              cargo test --locked --test chart_registry -- --ignored | tee "$RUNNER_TEMP/test.log"
+            grep -q '1 passed' "$RUNNER_TEMP/test.log"
+          done
+
+  install:
+    runs-on: ubuntu-latest
+    env:
+      SELECTOR: app.kubernetes.io/instance=mcportal,app.kubernetes.io/component=gateway
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helm
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          curl -fsSL -o helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          sha256sum --check --strict <<< "${HELM_SHA256}  helm.tgz"
+          tar -xzf helm.tgz -C bin --strip-components=1 linux-amd64/helm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - uses: docker/setup-buildx-action@v3
+
+      # Reads the cache written by docker.yml.
+      - name: Build the image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: mcportal:ci
+          cache-from: type=gha
+
+      - name: Create the kind cluster
+        uses: helm/kind-action@v1
+        with:
+          cluster_name: chart
+
+      - name: Load the image into kind
+        run: kind load docker-image mcportal:ci --name chart
+
+      - name: Install, then upgrade with another config
+        run: |
+          deploy() {
+            helm "$@" mcportal "$CHART" -f "$CHART/ci/minimal-values.yaml" \
+              --set image.repository=mcportal,image.tag=ci,image.pullPolicy=Never \
+              --wait --timeout 3m
+            # `--wait` can return while old pods are still being scaled down.
+            kubectl rollout status deployment/mcportal --timeout 3m
+          }
+          # Pods being terminated are not listed.
+          pods() {
+            kubectl get pods -l "$SELECTOR" -o json \
+              | jq -r '.items[] | select(.metadata.deletionTimestamp == null) | .metadata.uid' | sort
+          }
+          expect_two() {
+            if [ "$(grep -c . <<< "$1")" != 2 ]; then
+              echo "::error::expected 2 pods $2, got: '$1'"
+              exit 1
+            fi
+          }
+
+          deploy install
+          before=$(pods)
+          expect_two "$before" "after the install"
+
+          deploy upgrade --set registry.gateway.name=Changed
+          after=$(pods)
+          expect_two "$after" "after the upgrade"
+
+          kept=$(comm -12 <(echo "$before") <(echo "$after"))
+          if [ -n "$kept" ]; then
+            echo "::error::pods not replaced by a config change: $kept"
+            exit 1
+          fi
+
+      - name: Cluster state
+        if: failure()
+        run: |
+          kubectl get all,configmap -o wide
+          kubectl describe pods -l "$SELECTOR"
+          kubectl logs -l "$SELECTOR" --prefix --tail 100

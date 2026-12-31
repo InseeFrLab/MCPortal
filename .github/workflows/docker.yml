@@ -2,10 +2,12 @@ name: Build and release Docker image
 
 # - Pull request         → tests + image build (not pushed).
 # - Push to the main branch → tests + image pushed as `latest` and `sha-<short>`.
-# - Tag `vX.Y.Z`          → tests + image pushed as `X.Y.Z`, `X.Y`, `latest`, then GitHub Release.
+# - Tag `vX.Y.Z`          → tests + image pushed as `X.Y.Z`, `X.Y`, `latest`, then the Helm chart
+#   (version `X.Y.Z`), then GitHub Release.
 #
 # Image: ghcr.io/inseefrlab/mcportal (authenticated with GITHUB_TOKEN, no secret to configure).
-# After the first push, make the package public in Settings → Packages if needed.
+# Chart: oci://ghcr.io/inseefrlab/charts/mcportal (tested by chart.yml).
+# After the first push, make both packages public in Settings → Packages if needed.
 
 on:
   push:
@@ -49,6 +51,14 @@ jobs:
             echo "::error::Tag $GITHUB_REF_NAME does not match Cargo.toml version $crate_version"
             exit 1
           fi
+          # The chart shares the version of the crate and of the image.
+          for key in version appVersion; do
+            chart_version=$(grep -m1 "^$key:" deploy/helm/mcportal/Chart.yaml | cut -d' ' -f2 | tr -d '"')
+            if [ "$chart_version" != "$tag_version" ]; then
+              echo "::error::Tag $GITHUB_REF_NAME does not match Chart.yaml $key $chart_version"
+              exit 1
+            fi
+          done
 
       - name: Tests
         run: cargo test --locked
@@ -104,9 +114,40 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
-  release:
+  chart:
     if: startsWith(github.ref, 'refs/tags/v')
     needs: docker
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    env:
+      # Same version as in chart.yml.
+      HELM_VERSION: v3.22.2
+      HELM_SHA256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install helm
+        run: |
+          mkdir -p "$RUNNER_TEMP/bin" && cd "$RUNNER_TEMP"
+          curl -fsSL -o helm.tgz "https://get.helm.sh/helm-${HELM_VERSION}-linux-amd64.tar.gz"
+          sha256sum --check --strict <<< "${HELM_SHA256}  helm.tgz"
+          tar -xzf helm.tgz -C bin --strip-components=1 linux-amd64/helm
+          echo "$RUNNER_TEMP/bin" >> "$GITHUB_PATH"
+
+      - name: Package and push the chart
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          helm package deploy/helm/mcportal --destination "$RUNNER_TEMP/chart"
+          helm registry login "$REGISTRY" --username "$GITHUB_ACTOR" --password-stdin <<< "$GH_TOKEN"
+          helm push "$RUNNER_TEMP/chart/mcportal-${GITHUB_REF_NAME#v}.tgz" \
+            "oci://${REGISTRY}/${GITHUB_REPOSITORY_OWNER,,}/charts"
+
+  release:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [docker, chart]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -121,4 +162,5 @@ jobs:
             --repo "$GITHUB_REPOSITORY" \
             --title "$GITHUB_REF_NAME" \
             --generate-notes \
-            --notes "Docker image: \`${IMAGE}:${GITHUB_REF_NAME#v}\` (digest \`${DIGEST}\`)"
+            --notes "Docker image: \`${IMAGE}:${GITHUB_REF_NAME#v}\` (digest \`${DIGEST}\`)
+          Helm chart: \`oci://${IMAGE%/*}/charts/mcportal\`, version \`${GITHUB_REF_NAME#v}\`"

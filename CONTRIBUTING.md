@@ -139,6 +139,25 @@ cargo test --test guide_drift -- --ignored
 4. Add a unit test in `config.rs`.
 5. Document the key in the README.
 
+The Helm chart needs no change: it passes the registry through as is.
+
+### Changing the Helm chart
+
+The chart is in `deploy/helm/mcportal`. With Helm 3, check every set of values
+(`.github/workflows/chart.yml` runs these checks and more):
+
+```bash
+for values in deploy/helm/mcportal/ci/*.yaml deploy/values-ssp.yaml; do
+  helm lint --strict deploy/helm/mcportal -f "$values"
+  helm template mcportal deploy/helm/mcportal -f "$values"
+done
+```
+
+### Bumping the version
+
+The crate, the image and the chart share one version: change `version` in `Cargo.toml` **and**
+`version` and `appVersion` in `deploy/helm/mcportal/Chart.yaml`. CI rejects a mismatch.
+
 ### Recording an architecture decision
 
 A structural decision (new dependency, protocol behavior, state or concurrency model,

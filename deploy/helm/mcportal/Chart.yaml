@@ -1,0 +1,13 @@
+apiVersion: v2
+name: mcportal
+description: MCP gateway that aggregates several MCP servers behind search_tools / call_tool
+type: application
+# `version` and `appVersion` both equal the crate version in Cargo.toml (checked by CI).
+version: 0.2.0
+appVersion: "0.2.0"
+# The native `preStop.sleep` action needs Kubernetes 1.30 (the distroless image has no shell).
+kubeVersion: ">=1.30.0-0"
+home: https://github.com/InseeFrLab/MCPortal
+icon: https://raw.githubusercontent.com/InseeFrLab/MCPortal/main/docs/assets/MCPortal_logo.png
+sources:
+  - https://github.com/InseeFrLab/MCPortal

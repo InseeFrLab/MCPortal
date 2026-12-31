@@ -53,9 +53,12 @@ on the request path, and the MCP protocol delegated to the official SDK
 ├── tests/
 │   ├── common/mod.rs        mock MCP upstream, gateway startup, test client
 │   ├── gateway.rs           end-to-end tests (client → gateway → mock upstream)
-│   └── guide_drift.rs       consistency of the deployment guide with the real registry
+│   ├── guide_drift.rs       consistency of the deployment guide with the real registry
+│   └── chart_registry.rs    the gateway accepts the registry rendered by the Helm chart
 ├── benches/overhead.rs      overhead measurement (criterion)
-├── deploy/kubernetes.yaml   deployment example
+├── deploy/
+│   ├── helm/mcportal/       Helm chart (ConfigMap, Deployment, Service, Ingress…)
+│   └── values-ssp.yaml      values of the SSP Cloud deployment
 └── Dockerfile
 ```
 
@@ -272,6 +275,13 @@ SIGTERM : /ready = 503 ─▶ axum stops accepting connections and waits for in-
 to restart. `/ready` waits for the first tool load, so that a new pod does not receive
 traffic with an empty catalog during a rolling update.
 
+In Kubernetes, the Helm chart passes the registry through unchanged, except
+`gateway.http.bind` (always `0.0.0.0:8000`) and, when a guide is given,
+`gateway.catalog.guide_path`. A hash of the ConfigMap in the pod annotations
+(`checksum/config`) turns every config change into a rolling update. The chart derives the
+termination grace period and the ingress read timeout from the largest `timeout` of the
+enabled servers, so that a deployment does not cut in-flight calls.
+
 ## Observability
 
 | Metric | Type | Labels |
@@ -307,6 +317,7 @@ longer value is rejected with a tool error that tells the LLM to shorten it.
 | Unit | `#[cfg(test)]` in each module | config, BM25, semaphores, extraction of guide citations, schema compilation |
 | Integration | `tests/gateway.rs` | end to end with real mock MCP servers: search (including `output_schema`), calls, structured results relayed as is, errors, timeout, saturation, catalog, guide, progress, older clients, graceful shutdown |
 | Guide drift | `tests/guide_drift.rs` (ignored by default) | cited servers enabled in the registry; cited tools present on the real upstreams |
+| Helm chart | `.github/workflows/chart.yml`, `tests/chart_registry.rs` (ignored by default) | rendered manifests valid for Kubernetes, computed timeouts, only the MCP path exposed; rendered registry accepted by `Config::load`; pods replaced on a config change (kind) |
 | Performance | `benches/overhead.rs` | direct call vs through the gateway |
 
 ## Design decisions

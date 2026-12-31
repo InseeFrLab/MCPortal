@@ -1,0 +1,16 @@
+apiVersion: v1
+kind: Service
+metadata:
+  name: {{ include "mcportal.fullname" . }}
+  labels:
+    {{- include "mcportal.labels" . | nindent 4 }}
+spec:
+  type: {{ .Values.service.type }}
+  selector:
+    {{- include "mcportal.selectorLabels" . | nindent 4 }}
+  ports:
+    - {name: mcp, port: {{ .Values.service.port | int }}, targetPort: mcp}
+    {{- if eq (include "mcportal.metricsEnabled" .) "true" }}
+    {{- if eq (include "mcportal.metricsPort" . | int) (int .Values.service.port) }}{{ fail "service.port must differ from registry.gateway.metrics.prometheus.port" }}{{ end }}
+    - {name: metrics, port: {{ include "mcportal.metricsPort" . }}, targetPort: metrics}   # cluster-internal (Prometheus scrape)
+    {{- end }}
