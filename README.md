@@ -79,7 +79,7 @@ gateway:
   health: {enabled: true, path: /health, probe_interval_seconds: 60, failure_threshold: 2}
   metrics: {log_level: INFO, json_logs: true, prometheus: {enabled: true, port: 9090}}
   concurrency: {acquire_timeout_seconds: 5}
-  # Local: loopback only + Host check. In Kubernetes: bind "0.0.0.0:8000" (see deploy/).
+  # Local: loopback only + Host check. In Kubernetes: bind is set by the Helm chart.
   http: {bind: "127.0.0.1:8000", path: /mcp, allowed_hosts: [localhost, 127.0.0.1, "::1"]}
 
 servers:
@@ -127,25 +127,54 @@ The `RUST_LOG` variable takes precedence over `log_level` (e.g. `RUST_LOG=mcport
 
 ## Deployment
 
-The image is published on GHCR by CI (`.github/workflows/docker.yml`):
+On Kubernetes (1.30 or newer), install the Helm 3 chart. Its values contain a registry like the
+one above, under the `registry` key. Remove `gateway.http.allowed_hosts` from it, or set it to
+the Ingress host: the localhost list above would reject requests from the Ingress with a 403.
 
-```bash
-docker pull ghcr.io/inseefrlab/mcportal:0.1.0   # or :latest
-# local build:
-docker build -t mcportal:0.1.0 .
+```yaml
+# values.yaml
+image:
+  tag: sha-f92e203   # image 0.1.0 does not start; remove once a later version is released
+registry:
+  gateway: {name: SSP Gateway}
+  servers:
+    - {name: mcpdiffusion, url: https://mcpdiffusion.lab.sspcloud.fr/mcp}
+ingress:
+  enabled: true
+  host: mcportal.example.org
 ```
 
-To release: bump `version` in `Cargo.toml`, then push a matching tag
-(`git tag v0.1.0 && git push origin v0.1.0`). CI runs the tests, pushes the
-`X.Y.Z`, `X.Y` and `latest` tags and creates the GitHub Release.
+```bash
+# From a checkout. Once a version later than 0.1.0 is released, the chart is also published:
+# replace the path with `oci://ghcr.io/inseefrlab/charts/mcportal --version X.Y.Z`.
+# To serve a deployment guide, add `--set-file guide=<file>.md`.
+helm upgrade --install mcportal deploy/helm/mcportal -f values.yaml
+```
 
-A Kubernetes example (ConfigMap, Deployment, Service) is provided in
-[`deploy/kubernetes.yaml`](deploy/kubernetes.yaml). Key points:
+The [chart README](deploy/helm/mcportal/README.md) covers the main values, upgrades and the
+migration from the former raw manifest; [`deploy/values-ssp.yaml`](deploy/values-ssp.yaml) is
+the SSP Cloud deployment. Key points:
 
-- the registry and the guide are mounted from a ConfigMap into `/config`;
-- a config change is deployed through a **rolling update** (no hot reload);
-- `terminationGracePeriodSeconds` must exceed the largest upstream `timeout`;
-- port 9090 (`/metrics`) must not be exposed by the ingress.
+- the registry and the guide are mounted from a ConfigMap into `/config`: no secrets in them;
+- a config change is deployed through a **rolling update** (no hot reload), which
+  `helm upgrade` triggers by itself;
+- the termination grace period and the ingress read timeout are computed from the largest
+  upstream `timeout`;
+- only the MCP path goes through the ingress, never `/health`, `/ready` or `/metrics`.
+
+The image alone is published on GHCR too:
+
+```bash
+docker pull ghcr.io/inseefrlab/mcportal:latest   # or a released version: X.Y.Z
+# local build:
+docker build -t mcportal:dev .
+```
+
+To release: bump `version` in `Cargo.toml`, and `version` and `appVersion` in
+`deploy/helm/mcportal/Chart.yaml`, to the same value, then push a matching tag
+(`git tag vX.Y.Z && git push origin vX.Y.Z`). CI (`.github/workflows/docker.yml`) runs the
+tests, pushes the `X.Y.Z`, `X.Y` and `latest` image tags, publishes the chart and creates the
+GitHub Release.
 
 ## Tests and measurements
 

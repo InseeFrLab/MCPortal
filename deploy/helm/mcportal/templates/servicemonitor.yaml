@@ -1,0 +1,16 @@
+{{- if and .Values.serviceMonitor.enabled (eq (include "mcportal.metricsEnabled" .) "true") -}}
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: {{ include "mcportal.fullname" . }}
+  labels:
+    {{- toYaml (mergeOverwrite (deepCopy (.Values.serviceMonitor.labels | default dict)) (include "mcportal.labels" . | fromYaml)) | nindent 4 }}
+spec:
+  selector:
+    matchLabels:
+      {{- include "mcportal.selectorLabels" . | nindent 6 }}
+  endpoints:
+    - port: metrics
+      path: /metrics
+      interval: {{ .Values.serviceMonitor.interval | quote }}
+{{- end }}

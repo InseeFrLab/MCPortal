@@ -1,0 +1,31 @@
+# CI: every optional resource enabled. The values asserted in .github/workflows/chart.yml
+# (grace period, proxy-read-timeout) come from the 45 s timeout below.
+registry:
+  gateway:
+    name: Full
+    catalog: {include_tool_inventory: true, guide_path: replaced-by-the-chart.md}
+    http: {path: /mcp, bind: "127.0.0.1:1234"}
+  servers:
+    - name: defaults                 # no timeout: 30 s
+      url: https://defaults.example.org/mcp
+      cache_ttl: 1000000             # must stay an integer once rendered
+    - name: slow
+      url: https://slow.example.org/mcp
+      timeout: 45.0
+      max_concurrency: 8
+
+guide: |
+  # Test guide
+
+  Use the server `slow` for données géographiques.
+
+ingress:
+  enabled: true
+  host: mcportal.example.org
+  annotations:
+    cert-manager.io/cluster-issuer: test
+
+podDisruptionBudget: {enabled: true, minAvailable: 1}
+serviceMonitor:
+  enabled: true
+  labels: {release: prometheus}

@@ -1,0 +1,12 @@
+{{- $data := dict "registry.yaml" (include "mcportal.registry" .) -}}
+{{- if .Values.guide -}}
+{{- $_ := set $data "guide.md" .Values.guide -}}
+{{- end -}}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "mcportal.fullname" . }}-config
+  labels:
+    {{- include "mcportal.labels" . | nindent 4 }}
+data:
+  {{- toYaml $data | nindent 2 }}

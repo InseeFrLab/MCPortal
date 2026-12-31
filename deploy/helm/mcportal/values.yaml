@@ -1,0 +1,86 @@
+# Default values of the MCPortal chart.
+
+image:
+  repository: ghcr.io/inseefrlab/mcportal
+  # Defaults to the chart's appVersion. Image 0.1.0 does not start (it needs a newer glibc than
+  # its base provides): until the next release, set a later tag such as sha-f92e203.
+  tag: ""
+  pullPolicy: IfNotPresent
+# Pull secrets of a private registry, e.g. [{name: my-secret}].
+imagePullSecrets: []
+
+# Replaces the chart name in resource names and labels.
+nameOverride: ""
+# Replaces the whole resource name prefix.
+fullnameOverride: ""
+
+# Several replicas are possible because the MCP server is stateless.
+replicaCount: 2
+
+# Content of registry.yaml, passed through as is (every key: src/config.rs).
+# It ends up in a ConfigMap: do not put secrets here.
+# `gateway.http.bind` is always set to 0.0.0.0:8000 by the chart.
+registry:
+  gateway:
+    # Name shown to MCP clients.
+    name: MCPortal
+  # Upstream MCP servers, e.g. [{name: demo, url: https://demo.example.org/mcp}].
+  servers: []
+
+# Deployment guide (Markdown). When set, mounted next to the registry and declared as
+# gateway.catalog.guide_path (it replaces any guide_path set in the registry).
+guide: ""
+
+service:
+  # Keep ClusterIP unless the network is trusted: the Service also reaches /health (internal
+  # URLs) and /metrics, which must not be public.
+  type: ClusterIP
+  # Port of the MCP endpoint. Metrics use the registry's Prometheus port.
+  port: 80
+
+# Only the MCP path of the registry (gateway.http.path) is exposed.
+ingress:
+  enabled: false
+  # The ingress-nginx annotations are computed only for `nginx`.
+  className: nginx
+  # Required when enabled.
+  host: ""
+  # Merged over the computed ingress-nginx annotations.
+  annotations: {}
+  tls:
+    enabled: true
+    # Defaults to <fullname>-tls.
+    secretName: ""
+
+# Resources of the gateway container.
+resources:
+  requests: {cpu: 100m, memory: 64Mi}
+  limits: {memory: 256Mi}
+
+# When null: largest `timeout` of the enabled servers + 15 s (5 s preStop, 10 s margin).
+# Set it explicitly if gateway.concurrency.acquire_timeout_seconds is raised well above its
+# default of 5 s: the wait for a permit comes on top of the upstream timeout.
+terminationGracePeriodSeconds: null
+
+podDisruptionBudget:
+  enabled: false
+  # Number or percentage. Keep it below replicaCount, or node drains are blocked.
+  minAvailable: 1
+
+# Needs the Prometheus operator, and metrics enabled in the registry (the default).
+serviceMonitor:
+  enabled: false
+  # Scrape interval.
+  interval: 30s
+  # Extra labels, for the operator's serviceMonitorSelector.
+  labels: {}
+
+# Extra annotations of the pods.
+podAnnotations: {}
+# Extra labels of the pods (they cannot replace the chart's own labels).
+podLabels: {}
+# Scheduling constraints, copied into the pod spec.
+nodeSelector: {}
+tolerations: []
+affinity: {}
+topologySpreadConstraints: []

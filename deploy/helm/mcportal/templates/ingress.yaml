@@ -1,0 +1,43 @@
+{{- if .Values.ingress.enabled -}}
+{{- $host := .Values.ingress.host -}}
+{{- if not $host -}}
+{{- fail "ingress.host is required when ingress.enabled is true" -}}
+{{- end -}}
+{{- $annotations := dict -}}
+{{- if eq .Values.ingress.className "nginx" -}}
+{{- /* MCP responses may be SSE streams (progress notifications): no buffering, and a read
+timeout above the largest upstream `timeout`. */ -}}
+{{- $_ := set $annotations "nginx.ingress.kubernetes.io/proxy-buffering" "off" -}}
+{{- $_ := set $annotations "nginx.ingress.kubernetes.io/proxy-read-timeout" (add (include "mcportal.maxCallSeconds" .) 15 | toString) -}}
+{{- end -}}
+{{- $annotations = mergeOverwrite $annotations (deepCopy (.Values.ingress.annotations | default dict)) -}}
+# Only the MCP path is exposed. /health (detailed status, upstream errors with internal URLs)
+# and /ready stay reachable by the kubelet probes only; /metrics is on another port.
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: {{ include "mcportal.fullname" . }}
+  labels:
+    {{- include "mcportal.labels" . | nindent 4 }}
+  {{- with $annotations }}
+  annotations:
+    {{- toYaml . | nindent 4 }}
+  {{- end }}
+spec:
+  {{- with .Values.ingress.className }}
+  ingressClassName: {{ . | quote }}
+  {{- end }}
+  {{- if .Values.ingress.tls.enabled }}
+  tls:
+    - hosts: [{{ $host | quote }}]
+      secretName: {{ .Values.ingress.tls.secretName | default (printf "%s-tls" (include "mcportal.fullname" .)) | quote }}
+  {{- end }}
+  rules:
+    - host: {{ $host | quote }}
+      http:
+        paths:
+          - path: {{ include "mcportal.mcpPath" . | quote }}
+            pathType: Exact
+            backend:
+              service: {name: {{ include "mcportal.fullname" . }}, port: {name: mcp}}
+{{- end }}

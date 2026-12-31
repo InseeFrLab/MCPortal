@@ -1,0 +1,5 @@
+# CI: no upstream server. Also installed for real in kind.
+registry:
+  gateway:
+    name: Minimal
+  servers: []

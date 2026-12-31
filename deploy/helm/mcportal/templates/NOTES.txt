@@ -1,0 +1,17 @@
+{{- $path := include "mcportal.mcpPath" . -}}
+MCPortal {{ default .Chart.AppVersion .Values.image.tag }} is deployed as {{ include "mcportal.fullname" . }}.
+{{ if .Values.ingress.enabled }}
+MCP endpoint: {{ ternary "https" "http" .Values.ingress.tls.enabled }}://{{ .Values.ingress.host }}{{ $path }}
+{{ else }}
+No Ingress: to reach the gateway from your machine,
+
+  kubectl --namespace {{ .Release.Namespace }} port-forward svc/{{ include "mcportal.fullname" . }} 8000:{{ .Values.service.port | int }}
+
+then connect an MCP client to http://localhost:8000{{ $path }}
+{{ end }}
+{{- if not .Values.registry.servers }}
+No upstream server is declared: set registry.servers to expose tools.
+{{ end }}
+{{- if and .Values.serviceMonitor.enabled (ne (include "mcportal.metricsEnabled" .) "true") }}
+serviceMonitor.enabled is ignored: Prometheus is disabled in the registry.
+{{ end }}
