@@ -181,6 +181,9 @@ cargo test --test guide_drift -- --ignored   # guide consistency with the regist
 cargo bench --bench overhead                 # gateway overhead
 ```
 
+The code runner (`crates/code-runner`) also has tests that need the real `monty` binary: see
+[CONTRIBUTING.md](CONTRIBUTING.md#checks-before-the-pull-request).
+
 Integration tests start real mock MCP servers on random ports: they need no external
 service.
 

@@ -7,3 +7,25 @@ rust-version = "1.98"
 description = "Runs the code mode scripts of MCPortal, apart from the gateway"
 license = "MIT"
 publish = false
+
+# Never the `monty` crate: the interpreter must only exist in the child process (ADR-0010).
+# The monty-* versions must match the `monty` binary.
+[dependencies]
+monty-proto = { version = "=1.7.0", features = ["grpc"] }
+monty-types = "=1.7.0"
+tonic = { version = "0.14.9", default-features = false, features = ["server"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-stream = { version = "0.1", default-features = false }
+tower = { version = "0.5", default-features = false, features = ["util"] }
+http = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive", "env"] }
+anyhow = "1"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["json"] }
+
+[dev-dependencies]
+monty-pool = "=1.7.0"
+# Raw gRPC client, for what monty-pool never does (stop reading, oversize frames).
+tonic = { version = "0.14.9", default-features = false, features = ["channel"] }
+serde_json = "1"

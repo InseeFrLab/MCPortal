@@ -1,4 +1,17 @@
-//! Code mode runner: will relay the gateway's gRPC streams to `monty subprocess`, with one
-//! fresh process per script (see `docs/adr/0010-code-mode-separate-runner.md`).
+//! Code mode runner: relays each gRPC stream of the gateway to its own `monty subprocess`
+//! (see `docs/adr/0010-code-mode-separate-runner.md`).
 //!
-//! Skeleton: the relay is not implemented yet, this library is empty.
+//! The protocol is Monty's own (`monty-proto`): one gRPC message is one frame,
+//! `[u32 LE length][bytes]`, on the standard input or output of the worker. The runner never
+//! decodes a message and does not link the interpreter.
+//!
+//! - [`config`]: options and environment variables.
+//! - [`server`]: gRPC server, admission (capacity, shutdown) and drain.
+//! - [`session`]: one worker process, from its launch to its death.
+
+pub mod config;
+pub mod server;
+pub mod session;
+
+pub use config::Config;
+pub use server::serve;

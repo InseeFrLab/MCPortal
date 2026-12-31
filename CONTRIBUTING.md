@@ -83,6 +83,14 @@ real upstream servers):
 cargo test --test guide_drift -- --ignored
 ```
 
+If you change `crates/code-runner`, also run its tests against the real Monty. They need the `monty`
+binary, in the version pinned in `crates/code-runner/Cargo.toml` (about 6 minutes to build, once):
+
+```bash
+cargo install monty-runtime --version =1.7.0 --locked --no-default-features --root ~/.local/monty-1.7.0
+MONTY_BIN=~/.local/monty-1.7.0/bin/monty cargo test -p mcportal-code-runner -- --ignored
+```
+
 ### Pull request checklist
 
 - [ ] The checks above pass.

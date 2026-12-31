@@ -35,6 +35,9 @@ env:
 jobs:
   test:
     runs-on: ubuntu-latest
+    env:
+      # Same version as the monty-* crates in crates/code-runner/Cargo.toml.
+      MONTY_VERSION: 1.7.0
     steps:
       - uses: actions/checkout@v4
 
@@ -62,6 +65,26 @@ jobs:
 
       - name: Tests
         run: cargo test --workspace --locked
+
+      # Real `monty` binary for the ignored tests of the code runner (~6 min to build).
+      - name: Cache Monty
+        id: monty
+        uses: actions/cache@v4
+        with:
+          path: ~/.local/monty-${{ env.MONTY_VERSION }}
+          key: monty-${{ runner.os }}-${{ runner.arch }}-${{ env.MONTY_VERSION }}
+
+      - name: Install Monty
+        if: steps.monty.outputs.cache-hit != 'true'
+        run: >
+          cargo install monty-runtime --version "=$MONTY_VERSION" --locked --no-default-features
+          --root "$HOME/.local/monty-$MONTY_VERSION"
+
+      # Only this crate: the other ignored tests need the network or a rendered chart.
+      - name: Tests with Monty
+        run: |
+          export MONTY_BIN="$HOME/.local/monty-$MONTY_VERSION/bin/monty"
+          cargo test --locked -p mcportal-code-runner -- --ignored
 
   docker:
     needs: test

@@ -51,7 +51,12 @@ state, no lock on the request path, and the MCP protocol delegated to the offici
 │   ├── server.rs            axum routers, /health, /ready, /metrics, graceful shutdown
 │   └── telemetry.rs         tracing logs (JSON) + Prometheus export, metric names
 ├── crates/
-│   └── code-runner/         `mcportal-code-runner`: skeleton, runs nothing yet
+│   └── code-runner/         `mcportal-code-runner`: runs the scripts of the code mode
+│       ├── src/main.rs      binary: options, worker check, logs, signals
+│       ├── src/config.rs    options and environment variables
+│       ├── src/server.rs    gRPC server, admission, drain
+│       ├── src/session.rs   one worker process: launch, relay, kill
+│       └── tests/           relay.rs (fake workers), monty.rs (real Monty)
 ├── tests/
 │   ├── common/mod.rs        mock MCP upstream, gateway startup, test client
 │   ├── gateway.rs           end-to-end tests (client → gateway → mock upstream)
@@ -70,9 +75,8 @@ together. This is what lets the tests and the benchmark start a real in-memory g
 The repository is a Cargo workspace
 ([ADR-0011](docs/adr/0011-code-mode-crates.md)). The root package is the gateway, and the only
 one built by default and shipped in the image; `--workspace` covers the crates in `crates/`
-too. `mcportal-code-runner` will run the scripts of the code mode
-([ADR-0010](docs/adr/0010-code-mode-separate-runner.md)); for now its binary only exits with
-an error, and the gateway does not use it.
+too. `mcportal-code-runner` runs the scripts of the code mode (see [Code runner](#code-runner));
+the gateway does not use it yet.
 
 ## Modules
 
@@ -300,6 +304,48 @@ In Kubernetes, the Helm chart passes the registry through unchanged, except
 termination grace period and the ingress read timeout from the largest `timeout` of the
 enabled servers, so that a deployment does not cut in-flight calls.
 
+## Code runner
+
+`mcportal-code-runner` ([ADR-0010](docs/adr/0010-code-mode-separate-runner.md)) relays each gRPC
+stream to a `monty subprocess` of its own. The protocol is Monty's (`monty-proto`): one gRPC
+message is one `[u32 LE length][bytes]` frame on the worker's standard input or output. The runner
+decodes no message and does not link the interpreter.
+
+```text
+stream opened ──▶ permit? ──no──▶ refused at once (cause `capacity`, or `server_shutdown`)
+                    │ yes
+                    ▼
+        launch `monty subprocess`, empty environment, no shell
+                    ▼
+        relay both ways, until the first of: client closed or lost, worker ended,
+                    │                        frame too large, session timeout
+                    ▼
+        kill and reap the worker ──▶ log line ──▶ release the permit ──▶ end the stream
+```
+
+- **The permit outlives the process**, never the reverse, and the stream ends last: a client that
+  saw its stream end finds the place free.
+- **The session timeout covers everything**, including a send to a client that stopped reading. A
+  slot of the outgoing channel is reserved for the final status, so sending it never waits.
+- **Frame size**: at most `MAX_FRAME_LEN` (256 MiB), checked on the announced length before any
+  allocation, by tonic from the client and by `read_frame` from the worker.
+- **Vanished gateway**: HTTP/2 pings every 10 s, with 10 s to answer. Its workers are freed within
+  20 s, without waiting for the session timeout.
+- **Startup**: `<monty-bin> --version` must succeed, otherwise the runner exits with an error.
+- **SIGTERM**: new sessions are refused, those in progress finish (at most the session timeout), then
+  the process exits. Connections still open 5 s after the last session are cut.
+- **Logs**: JSON on standard output, level fixed at `info` (`RUST_LOG` is ignored). They never carry
+  the content of a message. The worker's standard error is discarded for the same reason: a panic
+  message can quote the script.
+
+Each stream, refused ones included, produces one `"message": "session"` line:
+
+| Field | Content |
+| --- | --- |
+| `outcome` | `closed` (by the client: normal end, or a script it gave up on), `disconnected`, `worker_exited`, `out_of_memory`, `session_timeout`, `frame_too_large` (from the worker), `protocol_violation` (message too large from the client); refused: `capacity`, `server_shutdown`, `worker_unavailable` |
+| `duration_ms` | life of the session, 0 if refused |
+| `exit_code` | only when the worker ended by itself; absent if a signal killed it |
+
 ## Observability
 
 | Metric | Type | Labels |
@@ -336,6 +382,8 @@ longer value is rejected with a tool error that tells the LLM to shorten it.
 | Integration | `tests/gateway.rs` | end to end with real mock MCP servers: search (including `output_schema`), calls, structured results relayed as is, errors, timeout, saturation, catalog, guide, progress, older clients, graceful shutdown |
 | Guide drift | `tests/guide_drift.rs` (ignored by default) | cited servers enabled in the registry; cited tools present on the real upstreams |
 | Helm chart | `.github/workflows/chart.yml`, `tests/chart_registry.rs` (ignored by default) | rendered manifests valid for Kubernetes, computed timeouts, only the MCP path exposed; rendered registry accepted by `Config::load`; pods replaced on a config change (kind) |
+| Code runner, relay | `crates/code-runner/tests/relay.rs` | fake workers and a bare gRPC client: every abnormal end of a session frees its place (stalled or vanished client, hung worker, oversize frame), no message content in the logs |
+| Code runner, Monty | `crates/code-runner/tests/monty.rs` (ignored by default, needs `MONTY_BIN`) | real `monty` and `monty-pool` client: script, capacity, abandon, session timeout, no process left, empty environment, SIGTERM during a script |
 | Performance | `benches/overhead.rs` | direct call vs through the gateway |
 
 ## Design decisions
